@@ -1,0 +1,28 @@
+env_seed: 1
+
+env_kwargs:
+  pantograph: 1
+  speed_kmh: 200.0
+  # DSA380。每回合在 [200, 240] km/h 均匀采样。评估和选模都用 200/220/240。
+  speed_range_kmh: [200.0, 240.0]
+  dt_base: 1.0e-4
+  control_freq: 100.0
+  action_max: 100.0
+  action_rate_weight: 0.01
+  action_penalty_weight: 0.01
+  wear_amplitude: 0.001
+  wear_wavelength: 0.6
+  irregularity: false
+  history_length: 0
+
+# 弓头低通，用来代替测不到的上框架慢变运动。接触力测量不进控制器。
+observer_hz: 2.0
+# 估计力再低通后才进入 LQR。下框架力到接触力在约 7 Hz 相位接近 -180°，追跨距频率会放大波动。
+feedback_hz: 2.5
+# 离散 LQI 权重。q_force 罚估计力误差，q_integral 罚它的积分，r_control 罚下框架主动力。
+q_force: 1.0
+q_integral: 0.5
+r_control: 2.0
+
+log_dir: "logs/lqr/dsa380/"
+model_dir: "models/lqr/dsa380/"

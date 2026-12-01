@@ -1,0 +1,65 @@
+env_seed: 1
+vectorize: "SubprocVecEnv"
+representation: "Basic_MLP"
+
+env_kwargs:
+  pantograph: 1
+  speed_kmh: 200.0
+  # DSA380。每回合在 [200, 240] km/h 均匀采样。评估和选模都用 200/220/240。
+  speed_range_kmh: [200.0, 240.0]
+  dt_base: 1.0e-4
+  control_freq: 100.0
+  action_max: 100.0
+  action_rate_weight: 0.01
+  action_penalty_weight: 0.01
+  wear_amplitude: 0.001
+  wear_wavelength: 0.6
+  irregularity: false
+  # 0：不堆叠帧。观测是当前 y1, v1, a1, v_train, a_{t-1}。
+  history_length: 0
+
+# Basic_MLP 只表示当前帧，没有单独的编码器。各三层隐藏层，宽度 256。
+# actor：观测 → 256 → 256 → 256 → (loc, scale)。loc 限制在 ±5，scale 限制在 [0.05, 2]。
+# critic：观测与动作在输入处拼接 → 256 → 256 → 256 → Q
+actor_hidden_size: [256, 256, 256]
+critic_hidden_size: [256, 256, 256]
+activation: "relu"
+
+seed: 1
+parallels: 4
+buffer_size: 200000
+batch_size: 128
+# 演员比批评家慢。无历史策略的确定性均值在 200 km/h 会抬到十几牛以上，把 0–20 Hz 打坏。
+learning_rate_actor: 0.0001
+learning_rate_critic: 0.0003
+learning_rate_alpha: 0.0003
+gamma: 0.99
+alpha: 0.2
+use_automatic_entropy_tuning: True
+# 温度把 -log π 调到这个值。1 维动作的标准目标是 -action_dim。
+target_entropy: -1
+# 温度下限。上一轮自动调节降到 0.007，策略收成尖峰，200 km/h 退不回来。
+min_alpha: 0.05
+tau: 0.005
+
+# 每 8 个向量步（32 条转移）做一次 batch=128 更新：每条新数据 4 个梯度样本。
+# 这些更新里批评家每次都走，演员和温度每 2 次才走一次。
+training_frequency: 8
+actor_update_interval: 2
+running_steps: 500000
+start_training: 5000
+n_epochs: 1
+
+use_grad_clip: True
+grad_clip_norm: 0.2
+use_obsnorm: True
+obsnorm_range: 5
+
+device: "cuda:0"
+test_mode: False
+
+# 选模分数：各速度 (σ20 比值 + 0–20 Hz 带功率比值) / 2 的平均。合格线另要求带功率低于零控、σ20 不高于零控、|bias|/F* ≤ bias_gate。
+bias_gate: 0.05
+eval_interval: 25000
+log_dir: "logs/sac/dsa380/"
+model_dir: "models/sac/dsa380/"
