@@ -5,24 +5,17 @@ representation: "Recurrent_LSTM"
 env_kwargs:
   pantograph: 1
   speed_kmh: 200.0
-  # DSA380。每回合在 [200, 240] km/h 均匀采样。评估和选模都用 200/220/240。
-  speed_range_kmh: [200.0, 240.0]
-  dt_base: 1.0e-4
-  control_freq: 100.0
+  speed_range_kmh: [180.0, 220.0]
+  dt_base: 1.0e-3
   action_max: 100.0
   action_rate_weight: 0.01
   action_penalty_weight: 0.01
   wear_amplitude: 0.001
   wear_wavelength: 0.6
   irregularity: false
-  # 0：不堆叠帧，factory 不会加 CatFrames。长记忆在 LSTM 状态里，最近 32 帧由算法自己投影。
   history_length: 0
 
-# LSTM 宽度。层数在编码器里固定为 2。LSTM 仍只吃当前帧。
 representation_hidden_size: [256]
-# 最近 32 帧（0.32 s）线性投影到 32 维，再拼在第二层隐状态后面。
-obs_window: 32
-obs_window_features: 32
 # actor 与 critic 头各三层隐藏层。
 actor_hidden_size: [256, 256, 256]
 critic_hidden_size: [256, 256, 256]
@@ -30,36 +23,34 @@ activation: "relu"
 
 seed: 1
 parallels: 4
-buffer_size: 200000
-# 每次更新采样的连续片段条数，不是转移条数。
+buffer_size: 20000
+
 batch_size: 128
-# 学习段长度。200–240 km/h 正常回合大约 169–202 步，都短于 240，从回合起点取整段再补齐。
-sequence_length: 240
+
+sequence_length: 24
 learning_rate_actor: 0.0003
 learning_rate_critic: 0.0003
 learning_rate_alpha: 0.0003
-gamma: 0.99
+gamma: 0.9989955
 alpha: 0.2
 use_automatic_entropy_tuning: True
-# 目标熵固定为 -action_dim，不从这里读取。动作是 1 维，即为 -1。
 tau: 0.005
 
-# 每 8 个向量步做一次更新。批评家每次都走，演员和温度每 2 次才走一次。
 training_frequency: 8
 actor_update_interval: 2
-running_steps: 500000
-start_training: 5000
+running_steps: 5000000
+start_training: 50000
 n_epochs: 1
 
 use_grad_clip: True
 grad_clip_norm: 0.2
 use_obsnorm: True
-obsnorm_range: 5
+obsnorm_range: 10
 
 device: "cuda:0"
 test_mode: False
 
 bias_gate: 0.05
-eval_interval: 25000
+eval_interval: 250000
 log_dir: "logs/recurrent_sac/dsa380/"
 model_dir: "models/recurrent_sac/dsa380/"

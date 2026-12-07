@@ -1,25 +1,21 @@
 env_seed: 1
 vectorize: "SubprocVecEnv"
-representation: "History_MLP"
 
 env_kwargs:
   pantograph: 1
   speed_kmh: 200.0
-  # DSA380。每回合在 [200, 240] km/h 均匀采样。评估和选模都用 200/220/240。
-  speed_range_kmh: [200.0, 240.0]
-  dt_base: 1.0e-4
-  control_freq: 100.0
+  speed_range_kmh: [180.0, 220.0]
+  dt_base: 1.0e-3
   action_max: 100.0
   action_rate_weight: 0.01
   action_penalty_weight: 0.01
   wear_amplitude: 0.001
   wear_wavelength: 0.6
   irregularity: false
-  # 最近 100 帧堆叠，展平后送进 MLP。
-  history_length: 100
+  history_length: 10
 
 # 表征一层，宽度 256。actor/critic 头各三层隐藏层，宽度 256。
-# 表征输入是展平后的 100×5。
+# 表征输入是展平后的 10×3。
 # actor：展平观测 → 256 → 256 → 256 → 256 → (loc, scale)
 # critic：展平观测 → 256，再与动作拼接 → 256 → 256 → 256 → Q
 representation_hidden_size: [256]
@@ -28,9 +24,9 @@ critic_hidden_size: [256, 256, 256]
 activation: "relu"
 
 seed: 1
-parallels: 4
-buffer_size: 200000
-batch_size: 128
+parallels: 1
+buffer_size: 1000000
+batch_size: 256
 learning_rate_actor: 0.0003
 learning_rate_critic: 0.0003
 learning_rate_alpha: 0.0003
@@ -40,21 +36,20 @@ use_automatic_entropy_tuning: True
 target_entropy: -1
 tau: 0.005
 
-# 每 8 个向量步（32 条转移）做一次 batch=128 更新：每条新数据 4 个梯度样本
-training_frequency: 8
-running_steps: 500000
-start_training: 5000
+training_frequency: 1
+actor_update_interval: 1
+running_steps: 5000000
+start_training: 100
 n_epochs: 1
 
-use_grad_clip: True
+use_grad_clip: False
 grad_clip_norm: 0.2
 use_obsnorm: True
-obsnorm_range: 5
+obsnorm_range: 10
 
 device: "cuda:0"
 test_mode: False
-# 选模分数：各速度 (σ20 比值 + 0–20 Hz 带功率比值) / 2 的平均。合格线另要求带功率低于零控、σ20 不高于零控、|bias|/F* ≤ bias_gate。
 bias_gate: 0.05
-eval_interval: 25000
+eval_interval: 250000
 log_dir: "logs/mlp_sac/dsa380/"
 model_dir: "models/mlp_sac/dsa380/"

@@ -1,13 +1,11 @@
-import operator
-
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
 
 PANTOGRAPH = 1  # 1 = DSA380; 2 = DSA250; 3 = TSG18F
-RIGID_OVERHEAD_CONTACT_SYSTEM = 3
+RIGID_OVERHEAD_CONTACT_SYSTEM = 1
 SPEED_KMH = 200  # [km/h]
 NM = 200
-DT_BASE = 1e-4  # [s]，积分步长；控制周期由 control_freq 决定
+DT_BASE = 1e-3  # [s]，积分步长，也是控制步长
 G = 9.8  # [m/s²]
 
 # KS 为受电弓–接触网之间的接触弹簧刚度
@@ -15,40 +13,26 @@ KS = 82300  # 接触刚度 [N/m]
 ALPHA_C = 0.0125
 BETA_C = 0.0001
 
-N_SKIP_SPANS = 8  # 统计稳定段时剔除首尾各 N_SKIP_SPANS 跨
-# 预应力参考位移采样窗口独立于 episode 的 skip_spans；两者默认采用同一稳定段约定。
-PRELOAD_CALIBRATION_SKIP_SPANS = N_SKIP_SPANS
+N_SKIP_SPANS = 8
 
 MAX_NEWTON_ITER = 10  # 每步接触 Newton / 有效集迭代最大次数
 
-WEAR_AMPLITUDE = 1.0e-3  # [0.2e-3, 3e-3] m
-WEAR_WAVELENGTH = 0.6  # [0.4, 1.2] m
+WEAR_AMPLITUDE = 0.0  # [0.2e-3, 3e-3] m
+WEAR_WAVELENGTH = 0.0  # [0.4, 1.2] m
 
 
 BUSBAR_JOINT_OFFSET = 0.0  # [m]
 
 
 def target_contact_force(speed_kmh: float) -> float:
-    """速度相关的目标接触力，同时作为受电弓静态抬升力 [N]。"""
-    if not np.isfinite(speed_kmh) or speed_kmh <= 0:
-        raise ValueError(f'speed_kmh must be finite and positive, got {speed_kmh}')
     return 0.00097 * float(speed_kmh) ** 2 + 70.0
 
 
-def _require_int(name: str, value, minimum: int) -> int:
-    if isinstance(value, bool):
-        raise TypeError(f'{name} must be an integer >= {minimum}, got {value!r}')
-    try:
-        value = operator.index(value)
-    except TypeError as exc:
-        raise ValueError(f'{name} must be an integer >= {minimum}, got {value!r}') from exc
-    if value < minimum:
-        raise ValueError(f'{name} must be >= {minimum}, got {value}')
-    return int(value)
+def uplift_force(speed_kmh: float) -> float:
+    return 0.00097 * float(speed_kmh) ** 2 + 100.0
 
 
 def actuator_force(command_n: float, delta: float = 1.0, bias_n: float = 0.0) -> float:
-    """实际作动力 u = δ f3 + v。v 是附加偏差 [N]。δ=1 且 v=0 时等于控制器输出。"""
     return float(delta) * float(command_n) + float(bias_n)
 
 
@@ -57,16 +41,18 @@ def contact_wire_wear(
     A_w: float = WEAR_AMPLITUDE,
     lambda_w: float = WEAR_WAVELENGTH,
 ):
-    """接触线不平顺 w_c = A_w/2 · (1 - cos(2πx/λ_w))。"""
     return 0.5 * A_w * (1.0 - np.cos(2.0 * np.pi * x / lambda_w))
 
 
-def contact_penetration(y_pantograph: float, y_contact_wire: float, wear_depth: float = 0.0) -> float:
-    """穿透量 = 弓头位移 - 接触线位移 - 磨耗深度，向上为正。"""
+def contact_penetration(
+    y_pantograph: float, y_contact_wire: float, wear_depth: float = 0.0
+) -> float:
     return y_pantograph - y_contact_wire - wear_depth
 
 
-def rigid_overhead_contact_system_params(rigid_overhead_contact_system: int, N_spans: int | None = None):
+def rigid_overhead_contact_system_params(
+    rigid_overhead_contact_system: int, N_spans: int | None = None
+):
     """返回指定刚性接触网预设的结构参数。
 
     返回 (L, N, rhoA, EI, KEQ, MEQ, MZ, L_MZ).
@@ -76,43 +62,39 @@ def rigid_overhead_contact_system_params(rigid_overhead_contact_system: int, N_s
         2: (8.5, 30, 7.1, 2.7e5, 6e5, 7.0, 2.84, 12.0),  # case 2
         3: (8.0, 30, 7.25, 2.69e5, 6e4, 7.0, 2.84, 12.0),  # case 3
     }
-    if rigid_overhead_contact_system not in table:
-        raise ValueError(
-            f'RIGID_OVERHEAD_CONTACT_SYSTEM must be 1-3, the current value is {rigid_overhead_contact_system}.'
-        )
     L, N_default, rhoA, EI, KEQ, MEQ, MZ, L_MZ = table[rigid_overhead_contact_system]
-    N = _require_int('N_spans', N_spans, 1) if N_spans is not None else N_default
+    N = int(N_spans) if N_spans is not None else N_default
     return L, N, rhoA, EI, KEQ, MEQ, MZ, L_MZ
 
 
-def pantograph_params(ptype: int, scale: dict[str, float] | None = None):
+def pantograph_params(ptype: int):
     """返回所选受电弓的 (m1,m2,m3, k1,k2,k3, c1,c2,c3)。"""
     table = {
         1: (7.12, 6.00, 5.80, 9430.0, 14100.0, 0.1, 0, 0, 70.0),  # DSA380
         2: (7.51, 5.855, 4.645, 8380.0, 6200.0, 80.0, 0, 0, 70),  # DSA250
         3: (10.31, 6.15, 15.30, 53415.8, 6754.2, 40687.0, 29.60, 0.20, 1.14),  # TSG18F
     }
-    if ptype not in table:
-        raise ValueError(f'PANTOGRAPH must be 1-3, the current value is {ptype}')
-    values = list(table[ptype])
-    names = ('m1', 'm2', 'm3', 'k1', 'k2', 'k3', 'c1', 'c2', 'c3')
-    if scale:
-        unknown = set(scale) - set(names)
-        if unknown:
-            raise ValueError(f'unknown pantograph parameter(s): {", ".join(sorted(unknown))}')
-        for name, factor in scale.items():
-            if not np.isfinite(factor) or factor <= 0:
-                raise ValueError(f'pantograph scale for {name} must be finite and positive, got {factor}')
-            values[names.index(name)] *= float(factor)
-    return tuple(values)
+    return table[ptype]
 
 
-def compute_busbar_positions(LS: float, l_mz: float, offset: float = BUSBAR_JOINT_OFFSET) -> np.ndarray:
+def estimated_contact_force(
+    head_acceleration: float,
+    upper_frame_acceleration: float,
+    head_minus_lower_m: float,
+    pantograph: int,
+) -> float:
+    m1, m2, _m3, k1, k2, _k3, _c1, _c2, _c3 = pantograph_params(int(pantograph))
+    head_compression = (
+        m2 * float(upper_frame_acceleration) + k2 * float(head_minus_lower_m)
+    ) / (k1 + k2)
+    force = -m1 * float(head_acceleration) - k1 * head_compression
+    return max(0.0, force)
+
+
+def compute_busbar_positions(
+    LS: float, l_mz: float, offset: float = BUSBAR_JOINT_OFFSET
+) -> np.ndarray:
     """返回等间距布置下的汇流排接头位置。"""
-    if l_mz <= 0:
-        raise ValueError(f'l_mz must be positive, got {l_mz}')
-    if not 0 <= offset < LS:
-        raise ValueError(f'offset must satisfy 0 <= offset < LS, got offset={offset}, LS={LS}')
     return np.arange(offset, LS, l_mz, dtype=float)
 
 
@@ -128,25 +110,14 @@ class ProcsCore:
         irregularity: bool = False,
         wear_amplitude: float = 0.0,  # 接触线磨耗幅值 [m]
         wear_wavelength: float = WEAR_WAVELENGTH,  # 接触线磨耗波长 [m]
-        pantograph_param_scale: dict[str, float] | None = None,
         busbar_joint_offset: float = BUSBAR_JOINT_OFFSET,
         max_newton_iter: int = MAX_NEWTON_ITER,
         skip_spans: int = N_SKIP_SPANS,
     ):
-        NM = _require_int('NM', NM, 1)
-        N_spans = _require_int('N_spans', N_spans, 1)
-        if NM < N_spans - 1:
-            raise ValueError(f'NM must be >= N_spans - 1 ({N_spans - 1}), got {NM}')
-        max_newton_iter = _require_int('max_newton_iter', max_newton_iter, 2)
-        skip_spans = _require_int('skip_spans', skip_spans, 0)
-        if not np.isfinite(dt_base) or dt_base <= 0:
-            raise ValueError(f'dt_base must be finite and positive, got {dt_base}')
-        if not np.isfinite(speed_kmh) or speed_kmh <= 0:
-            raise ValueError(f'speed_kmh must be finite and positive, got {speed_kmh}')
-        if not np.isfinite(wear_amplitude) or wear_amplitude < 0:
-            raise ValueError(f'wear_amplitude must be finite and non-negative, got {wear_amplitude}')
-        if not np.isfinite(wear_wavelength) or wear_wavelength <= 0:
-            raise ValueError(f'wear_wavelength must be finite and positive, got {wear_wavelength}')
+        NM = int(NM)
+        N_spans = int(N_spans)
+        max_newton_iter = int(max_newton_iter)
+        skip_spans = int(skip_spans)
 
         self.max_newton_iter = max_newton_iter
         self.skip_spans = skip_spans
@@ -158,15 +129,19 @@ class ProcsCore:
         self.L, self.N, self.rhoA, self.EI, self.KEQ, self.MEQ, self.MZ, self.L_MZ = (
             rigid_overhead_contact_system_params(rigid_overhead_contact_system, N_spans)
         )
-        self.m1, self.m2, self.m3, self.k1, self.k2, self.k3, self.c1, self.c2, self.c3 = pantograph_params(
-            pantograph, pantograph_param_scale
-        )
-        self.F0 = target_contact_force(speed_kmh)
-
+        (
+            self.m1,
+            self.m2,
+            self.m3,
+            self.k1,
+            self.k2,
+            self.k3,
+            self.c1,
+            self.c2,
+            self.c3,
+        ) = pantograph_params(pantograph)
+        self.F0 = uplift_force(speed_kmh)
         self.LS = self.L * self.N
-        if 2 * self.skip_spans * self.L >= self.LS:
-            raise ValueError(f'skip_spans={self.skip_spans} leaves no active window (LS={self.LS} m, L={self.L} m)')
-
         self.M_p = np.diag([self.m1, self.m2, self.m3])
         self.C_p = np.array(
             [
@@ -184,27 +159,22 @@ class ProcsCore:
             ],
             dtype=float,
         )
-        self.F_p = np.array([0.0, 0.0, self.F0])
-
         modes = np.arange(1, NM + 1, dtype=float)
         self.modes = modes
         self.norm_factor = np.sqrt(2.0 / (self.rhoA * self.LS))
-        # 简支梁固有频率公式：$$\omega_n = \left(\frac{n\pi}{L_S}\right)^2\sqrt{\frac{EI}{\rho A}}$$
         self.omega_n = (modes * np.pi / self.LS) ** 2 * np.sqrt(self.EI / self.rhoA)
-
         x_j = self.L * np.arange(1, self.N, dtype=float)
         Phi_sup = self.norm_factor * np.sin(np.outer(modes * np.pi / self.LS, x_j))
         M_add_sup = self.MEQ * Phi_sup @ Phi_sup.T
         K_add_sup = self.KEQ * Phi_sup @ Phi_sup.T
-
-        x_mz = compute_busbar_positions(self.LS, l_mz=self.L_MZ, offset=busbar_joint_offset)
+        x_mz = compute_busbar_positions(
+            self.LS, l_mz=self.L_MZ, offset=busbar_joint_offset
+        )
         Phi_mz = self.norm_factor * np.sin(np.outer(modes * np.pi / self.LS, x_mz))
         M_add_mz = self.MZ * Phi_mz @ Phi_mz.T
-
         self.M_cat = np.eye(NM) + M_add_sup + M_add_mz
         self.K_cat = np.diag(self.omega_n**2) + K_add_sup
         self.C_cat = ALPHA_C * self.M_cat + BETA_C * self.K_cat
-
         int_sin = (self.LS / (modes * np.pi)) * (1.0 - np.cos(modes * np.pi))
         F_grav_beam = -self.rhoA * G * self.norm_factor * int_sin
         F_grav_sup = -self.MEQ * G * Phi_sup.sum(axis=1)
@@ -235,17 +205,13 @@ class ProcsCore:
         self.C_sys[3:, 3:] = self.C_cat
         self.K_sys[:3, :3] = self.K_p
         self.K_sys[3:, 3:] = self.K_cat
-
-        # 受电弓装配预应力：根据全线平均局部柔度和固定稳定段平均静态位移设置名义准静态参考位置。
-        # F0 为下框架净抬升力；y3_reference 为接地弹簧 k3 的零力参考位置；
         K_cat_inv = np.linalg.solve(self.K_cat, np.eye(NM))
         c_cat_mean = np.trace(K_cat_inv) / (self.rhoA * self.LS)
         S_p = 1.0 / KS + 1.0 / self.k1 + 1.0 / self.k2 + c_cat_mean
-        # u_mean：固定稳定段（不足则全线）4096 点平均静态位移，与车速无关，可随结构复用
-        if self.LS > 2 * PRELOAD_CALIBRATION_SKIP_SPANS * self.L:
+        if self.LS > 2 * N_SKIP_SPANS * self.L:
             x_grid = np.linspace(
-                PRELOAD_CALIBRATION_SKIP_SPANS * self.L,
-                self.LS - PRELOAD_CALIBRATION_SKIP_SPANS * self.L,
+                N_SKIP_SPANS * self.L,
+                self.LS - N_SKIP_SPANS * self.L,
                 4096,
             )
         else:
@@ -254,11 +220,9 @@ class ProcsCore:
         u_mean = float(np.mean(phi_grid.T @ self.q_static))
         self._uplift_compliance = S_p
         self._wire_static_mean = u_mean
-        self.F_p_eff = np.zeros(3)
         self.F_base = np.zeros(n_dof)
         self.F_base[3:] = F_gravity
 
-        # Newmark 常数 (平均加速度: beta=0.25, gamma=0.5)
         self.beta_nm, gamma_nm = 0.25, 0.5
         self.a0 = 1.0 / (self.beta_nm * self.dt * self.dt)
         self.a1 = gamma_nm / (self.beta_nm * self.dt)
@@ -269,15 +233,17 @@ class ProcsCore:
         self.a6 = self.dt * (1.0 - gamma_nm)
         self.a7 = gamma_nm * self.dt
 
-        self.P = self.K_sys + self.a0 * self.M_sys + self.a1 * self.C_sys
-        self.cP = cho_factor(self.P, check_finite=True)
+        self.cP = cho_factor(
+            self.K_sys + self.a0 * self.M_sys + self.a1 * self.C_sys,
+            check_finite=True,
+        )
 
         self.w_buf = np.zeros(n_dof)
         self.w_buf[0] = 1.0
 
         self._set_uplift_force(self.F0)
 
-        self.reset(speed_kmh=speed_kmh)
+        self.reset(speed_kmh=speed_kmh, wear_amplitude=wear_amplitude)
 
     def _set_uplift_force(self, force_N: float) -> None:
         """更新速度相关抬升力及与其一致的静态初始状态。"""
@@ -294,7 +260,9 @@ class ProcsCore:
         u_c_0 = phi_0 @ self.q_static
         K_p_static = self.K_p.copy()
         K_p_static[0, 0] += KS
-        Y[:3] = np.linalg.solve(K_p_static, self.F_p_eff + np.array([KS * u_c_0, 0.0, 0.0]))
+        Y[:3] = np.linalg.solve(
+            K_p_static, self.F_p_eff + np.array([KS * u_c_0, 0.0, 0.0])
+        )
 
         Kc0 = np.zeros((self.n_dof, self.n_dof))
         Kc0[0, 0] = KS
@@ -307,37 +275,31 @@ class ProcsCore:
 
     def reset(
         self,
-        speed_kmh: float | None = None,
-        wear_amplitude: float | None = None,
+        speed_kmh: float,
+        wear_amplitude: float,
     ):
-        """重置仿真状态；可选更换车速 / 磨耗幅值（结构矩阵与初始状态复用）。"""
-        if wear_amplitude is not None:
-            if not np.isfinite(wear_amplitude) or wear_amplitude < 0:
-                raise ValueError(f'wear_amplitude must be finite and non-negative, got {wear_amplitude}')
-            self.wear_amplitude = float(wear_amplitude)
 
-        if speed_kmh is not None:
-            if not np.isfinite(speed_kmh) or speed_kmh <= 0:
-                raise ValueError(f'speed_kmh must be finite and positive, got {speed_kmh}')
-            speed_kmh = float(speed_kmh)
-            v = speed_kmh / 3.6
-            n_steps = int(np.floor(self.LS / v / self.dt)) + 1
-            t_vec = np.arange(n_steps, dtype=float) * self.dt
-            x_vec = v * t_vec
-            k_start = int(np.searchsorted(x_vec, self.skip_spans * self.L, side='left'))
-            k_end = int(np.searchsorted(x_vec, self.LS - self.skip_spans * self.L, side='right'))
-            if max(1, k_start) >= k_end:
-                raise ValueError('speed_kmh and dt_base leave no simulation step in the active window')
-            self.speed_kmh = speed_kmh
-            self.v = v
-            self.n_steps = n_steps
-            self.t_vec = t_vec
-            self.x_vec = x_vec
-            self.k_start = k_start
-            self.k_end = k_end
-            uplift_force = target_contact_force(speed_kmh)
-            if not np.isclose(self.F0, uplift_force):
-                self._set_uplift_force(uplift_force)
+        self.wear_amplitude = float(wear_amplitude)
+
+        speed_kmh = float(speed_kmh)
+        v = speed_kmh / 3.6
+        n_steps = int(np.floor(self.LS / v / self.dt)) + 1
+        t_vec = np.arange(n_steps, dtype=float) * self.dt
+        x_vec = v * t_vec
+        k_start = int(np.searchsorted(x_vec, self.skip_spans * self.L, side="left"))
+        k_end = int(
+            np.searchsorted(x_vec, self.LS - self.skip_spans * self.L, side="right")
+        )
+
+        self.speed_kmh = speed_kmh
+        self.v = v
+        self.t_vec = t_vec
+        self.x_vec = x_vec
+        self.k_start = k_start
+        self.k_end = k_end
+        force_N = uplift_force(speed_kmh)
+        if not np.isclose(self.F0, force_N):
+            self._set_uplift_force(force_N)
 
         self.Y = self._Y0.copy()
         self.V = self._V0.copy()
@@ -354,37 +316,36 @@ class ProcsCore:
         return self.norm_factor * np.sin(self.modes * np.pi * x / self.LS)
 
     def current_observation(self) -> np.ndarray:
+        # 弓头/上框架/下框架加速度，弓头−下框架位移，车速
         return np.array(
-            [self.Y[0], self.V[0], self.A[0], self.v, self.fc],
+            [self.A[0], self.A[1], self.A[2], self.Y[0] - self.Y[2], self.v],
             dtype=np.float64,
         )
 
-    def advance(self, n_inner: int, a: float = 0.0) -> dict:
-        n_inner = _require_int('n_inner', n_inner, 0)
-        if n_inner == 0:
-            return self._empty_history()
+    def advance(self, n_steps: int, a: float = 0.0) -> dict:
+        n_steps = int(n_steps)
 
         a = float(a)
-        if not np.isfinite(a):
-            raise ValueError(f'f3 must be finite, got {a!r}')
 
         F_base = self.F_base.copy()
         F_base[2] += a
 
         k0 = self.k
-        contact_force = np.empty(n_inner)
-        signed_force = np.empty(n_inner)
-        y_pantograph = np.empty(n_inner)
-        y_ocs = np.empty(n_inner)
+        contact_force = np.empty(n_steps)
+        signed_force = np.empty(n_steps)
 
-        for i in range(n_inner):
+        for i in range(n_steps):
             if self.k >= self.k_end:
                 # 到达终点，截断返回
-                return self._history_slice(k0, i, contact_force, signed_force, y_pantograph, y_ocs)
+                return self._history_slice(k0, i, contact_force, signed_force)
 
             xc = self.x_vec[self.k]
             phi = self.phi_at(xc)
-            w_cw = contact_wire_wear(xc, self.wear_amplitude, self.wear_wavelength) if self.irregularity else 0.0
+            w_cw = (
+                contact_wire_wear(xc, self.wear_amplitude, self.wear_wavelength)
+                if self.irregularity
+                else 0.0
+            )
 
             Ft_base = (
                 F_base
@@ -393,7 +354,11 @@ class ProcsCore:
             )
 
             # Newton / 有效集迭代
-            Y_new = self.Y + self.dt * self.V + (0.5 - self.beta_nm) * self.dt * self.dt * self.A
+            Y_new = (
+                self.Y
+                + self.dt * self.V
+                + (0.5 - self.beta_nm) * self.dt * self.dt * self.A
+            )
             in_contact = contact_penetration(Y_new[0], phi @ Y_new[3:], w_cw) > 0.0
             z = None
 
@@ -409,7 +374,9 @@ class ProcsCore:
                     if z is None:
                         z = cho_solve(self.cP, self.w_buf, check_finite=True)
                     u = cho_solve(self.cP, Ft, check_finite=True)
-                    Y_new = u - KS * (self.w_buf @ u) / (1.0 + KS * (self.w_buf @ z)) * z
+                    Y_new = (
+                        u - KS * (self.w_buf @ u) / (1.0 + KS * (self.w_buf @ z)) * z
+                    )
                 else:
                     Y_new = cho_solve(self.cP, Ft_base, check_finite=True)
 
@@ -420,8 +387,8 @@ class ProcsCore:
                 in_contact = in_contact_new
             else:
                 raise FloatingPointError(
-                    f'contact active-set failed to converge at inner step k={self.k} '
-                    f'after {self.max_newton_iter} iterations'
+                    f"contact active-set failed to converge at step k={self.k} "
+                    f"after {self.max_newton_iter} iterations"
                 )
 
             u_c_new = phi @ Y_new[3:]
@@ -437,12 +404,10 @@ class ProcsCore:
 
             contact_force[i] = fc
             signed_force[i] = signed
-            y_pantograph[i] = self.Y[0]
-            y_ocs[i] = u_c_new
 
             self.k += 1
 
-        return self._history_slice(k0, n_inner, contact_force, signed_force, y_pantograph, y_ocs)
+        return self._history_slice(k0, n_steps, contact_force, signed_force)
 
     def _history_slice(
         self,
@@ -450,28 +415,13 @@ class ProcsCore:
         n_actual: int,
         contact_force: np.ndarray,
         signed_force: np.ndarray,
-        y_pantograph: np.ndarray,
-        y_ocs: np.ndarray,
     ) -> dict:
         return {
-            'n_actual': n_actual,
-            'contact_force': contact_force[:n_actual],
-            'contact_force_signed': signed_force[:n_actual],
-            'y_pantograph': y_pantograph[:n_actual],
-            'y_ocs': y_ocs[:n_actual],
-            'time_s': self.t_vec[k0 : k0 + n_actual].copy(),
-            'position_m': self.x_vec[k0 : k0 + n_actual].copy(),
-        }
-
-    def _empty_history(self) -> dict:
-        return {
-            'n_actual': 0,
-            'contact_force': np.empty(0),
-            'contact_force_signed': np.empty(0),
-            'y_pantograph': np.empty(0),
-            'y_ocs': np.empty(0),
-            'time_s': np.empty(0),
-            'position_m': np.empty(0),
+            "n_actual": n_actual,
+            "contact_force": contact_force[:n_actual],
+            "contact_force_signed": signed_force[:n_actual],
+            "time_s": self.t_vec[k0 : k0 + n_actual].copy(),
+            "position_m": self.x_vec[k0 : k0 + n_actual].copy(),
         }
 
     def done(self) -> bool:

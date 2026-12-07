@@ -1,5 +1,3 @@
-"""评估受电弓 LQR。不训练。接触力不进控制器。"""
-
 from __future__ import annotations
 
 import argparse
@@ -13,8 +11,10 @@ if str(ROOT) not in sys.path:
 CONFIG_PATH = ROOT / "configs/lqr_procs.yaml"
 
 from control import PantographLQR
+from env.procs_core import DT_BASE
 from utils.config import load_config
 from utils.run_utils import (
+    EVAL_SPEEDS_KMH,
     add_robustness_arguments,
     configure_actuator,
     configure_irregularity,
@@ -23,6 +23,19 @@ from utils.run_utils import (
     eval_condition_name,
     evaluate_controller,
 )
+
+
+def lqr_gains(config, speed_kmh: float) -> tuple[float, float, float]:
+    table = getattr(config, "lqr_by_speed", None) or {}
+    params = table.get(int(speed_kmh), table.get(float(speed_kmh)))
+    if not isinstance(params, dict):
+        known = ", ".join(str(key) for key in table)
+        raise KeyError(f"no LQR gains for {speed_kmh:g} km/h; configured: {known}")
+    return (
+        float(params["q_force"]),
+        float(params["q_integral"]),
+        float(params["r_control"]),
+    )
 
 
 def run(
@@ -36,6 +49,21 @@ def run(
     pantograph: int | None = None,
     catenary: int | None = None,
 ) -> None:
+    if speed is None:
+        for eval_speed in EVAL_SPEEDS_KMH:
+            run(
+                eval_speed,
+                eval_seed,
+                irregularity,
+                wear_amplitude,
+                wear_wavelength,
+                actuator_delta,
+                actuator_bias,
+                pantograph,
+                catenary,
+            )
+        return
+
     config = load_config(CONFIG_PATH)
     env_kwargs, speed_dir = configure_speed_run(config, speed)
     env_kwargs = configure_irregularity(
@@ -52,16 +80,14 @@ def run(
     env_kwargs = configure_plant(env_kwargs, pantograph=pantograph, catenary=catenary)
     print(f"condition: {eval_condition_name(env_kwargs)}")
 
+    q_force, q_integral, r_control = lqr_gains(config, float(speed))
     controller = PantographLQR(
         pantograph=int(env_kwargs.get("pantograph", 1)),
-        pantograph_param_scale=env_kwargs.get("pantograph_param_scale"),
         action_max=float(env_kwargs.get("action_max", 100.0)),
-        control_freq=float(env_kwargs.get("control_freq", 100.0)),
-        observer_hz=config.observer_hz,
-        feedback_hz=config.feedback_hz,
-        q_force=config.q_force,
-        q_integral=config.q_integral,
-        r_control=config.r_control,
+        dt=float(env_kwargs.get("dt_base", DT_BASE)),
+        q_force=q_force,
+        q_integral=q_integral,
+        r_control=r_control,
     )
     evaluate_controller(
         controller,
@@ -86,13 +112,11 @@ def main() -> None:
         "--speed",
         type=float,
         default=None,
-        help="evaluate one speed in km/h; default runs 200 to 300",
     )
     parser.add_argument(
         "--eval-seed",
         type=int,
         default=101,
-        help="rollout seed for stochastic environments",
     )
     add_robustness_arguments(parser)
     args = parser.parse_args()

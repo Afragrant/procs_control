@@ -49,20 +49,52 @@ def filter_contact_force(
     return sosfilt(sos, force_n, zi=zi)[0]
 
 
+def _leading_contact_force(
+    time_s: np.ndarray | None,
+    force_n: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """窗口前的真实接触力。空序列表示没有这段。两个参数必须一起给。"""
+    if time_s is None and force_n is None:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty
+    if time_s is None or force_n is None:
+        raise ValueError('warmup time and force must be provided together')
+    time_s = np.asarray(time_s, dtype=np.float64)
+    force_n = np.asarray(force_n, dtype=np.float64)
+    if time_s.ndim != 1 or force_n.ndim != 1 or time_s.size != force_n.size:
+        raise ValueError('warmup time and force must be one-dimensional arrays of equal length')
+    return time_s, force_n
+
+
 def filtered_contact_force_sample_std(
     time_s: np.ndarray,
     force_n: np.ndarray,
     cutoff_hz: float = DEFAULT_CUTOFF_HZ,
+    *,
+    warmup_time_s: np.ndarray | None = None,
+    warmup_force_n: np.ndarray | None = None,
 ) -> float:
-    """0–20 Hz 低通后的样本标准差，分母是 N-1。滤不了时返回 nan。"""
+    """稳定段 0–20 Hz 低通后的样本标准差，分母是 N-1。滤不了时返回 nan。
+
+    warmup 是窗口前的真实接触力。先和稳定段接在一起滤波，再丢掉这段；
+    它不进入标准差。单向滤波的右端样本不影响窗口内的输出。
+    """
+    time_s = np.asarray(time_s, dtype=np.float64)
     force_n = np.asarray(force_n, dtype=np.float64)
     if force_n.size < 2:
         return float('nan')
+    warm_time, warm_force = _leading_contact_force(warmup_time_s, warmup_force_n)
+    if warm_force.size:
+        time_s = np.concatenate((warm_time, time_s))
+        force_n = np.concatenate((warm_force, force_n))
     try:
         filtered = filter_contact_force(time_s, force_n, cutoff_hz=cutoff_hz)
     except ValueError:
         return float('nan')
-    return float(filtered.std(ddof=1))
+    window = filtered[warm_force.size :]
+    if window.size < 2:
+        return float('nan')
+    return float(window.std(ddof=1))
 
 
 def contact_force_psd(

@@ -3,10 +3,8 @@ env_seed: 1
 env_kwargs:
   pantograph: 1
   speed_kmh: 200.0
-  # DSA380。每回合在 [200, 240] km/h 均匀采样。评估和选模都用 200/220/240。
-  speed_range_kmh: [200.0, 240.0]
-  dt_base: 1.0e-4
-  control_freq: 100.0
+  speed_range_kmh: [180.0, 220.0]
+  dt_base: 1.0e-3
   action_max: 100.0
   action_rate_weight: 0.01
   action_penalty_weight: 0.01
@@ -15,14 +13,12 @@ env_kwargs:
   irregularity: false
   history_length: 0
 
-# 弓头低通，用来代替测不到的上框架慢变运动。
-observer_hz: 2.0
-# PID 只看估计力的低通。下框架主动力追不上 0–20 Hz 的接触波动，追了会把波动放大。
-feedback_hz: 2.0
-# 主动力加在下框架，对接触波动有相位滞后。增益大了会把标准差放大，D 项同样如此，所以 kd 为 0。
-kp: 0.1
-ki: 0.05
-kd: 0.0
+# 180 km/h：kp=-0.15, ki=-0.40, kd=-0.001
+# 200 km/h：kp=-0.40, ki=-0.30, kd=0.0005
+# 220 km/h：kp=-0.10, ki=-0.60, kd=-0.002
+kp: -0.15
+ki: -0.40
+kd: -0.001
 
-log_dir: "logs/pid/dsa380/"
-model_dir: "models/pid/dsa380/"
+log_dir: "logs/pid/"
+model_dir: "models/pid/"

@@ -18,7 +18,7 @@ if __name__ == '__main__':
         os.environ.setdefault(_key, '1')
 
 from env import close_envs, make_envs
-from env.procs_env import parse_history_length
+from env.procs_env import OBSERVATION_DIM, parse_history_length
 from utils.config import load_config
 from utils.run_utils import (
     add_robustness_arguments,
@@ -39,7 +39,7 @@ from utils.run_utils import (
     validate_sac_training_steps,
 )
 
-OBS_SHAPE = (5,)
+OBS_SHAPE = (OBSERVATION_DIM,)
 
 
 def require_memoryless(config) -> None:
@@ -106,7 +106,7 @@ def run(
     agent = None
     try:
         assert_spaces(envs, obs_shape=OBS_SHAPE)
-        from algorithm.PPO import PPOAgent
+        from algorithm.PPO.PPO import PPOAgent
 
         agent = PPOAgent(config, envs)
         print_device(agent)

@@ -1,7 +1,4 @@
-"""Gymnasium DRL environment wrapping the rigid PROCS simulator."""
-
-import math
-from typing import Any, ClassVar
+from typing import Any
 
 import gymnasium as gym
 import numpy as np
@@ -13,41 +10,51 @@ from .procs_core import (
     WEAR_WAVELENGTH,
     ProcsCore,
     actuator_force,
-    rigid_overhead_contact_system_params,
     target_contact_force,
 )
 
-# 数值发散时终止回合，并施加大惩罚。
+# 弓头、上框架、下框架加速度，弓头−下框架位移，车速，上一步控制力
+OBSERVATION_DIM = 6
+
 DIVERGENCE_PENALTY = 1500.0
+FORCE_LIMIT_N_AT_OR_BELOW_200 = 300.0
+FORCE_LIMIT_N_ABOVE_200 = 350.0
+
+
+def force_limit_penalty(force_n: float, speed_kmh: float) -> float:
+    """速度不超过 200 km/h 时，接触力超过 300 N 罚 (fc-300)^2；更快时超过 350 N 罚 (fc-350)^2。"""
+    limit = (
+        FORCE_LIMIT_N_AT_OR_BELOW_200
+        if float(speed_kmh) <= 200.0
+        else FORCE_LIMIT_N_ABOVE_200
+    )
+    excess = float(force_n) - limit
+    return excess * excess if excess > 0.0 else 0.0
 
 
 class ProcsEnv(gym.Env):
-    metadata: ClassVar[dict[str, Any]] = {'render_modes': []}
-
     def __init__(
         self,
         pantograph: int = 1,
-        rigid_overhead_contact_system: int = 3,
+        rigid_overhead_contact_system: int = 1,
         NM: int = 200,
         N_spans: int = 30,
         dt_base: float = DT_BASE,
         speed_kmh: float = 200.0,
-        speed_range_kmh: tuple[float, float] | None = (200.0, 240.0),
+        speed_range_kmh: tuple[float, float] | None = None,
         irregularity: bool = False,
         wear_amplitude: float = WEAR_AMPLITUDE,
         wear_wavelength: float = WEAR_WAVELENGTH,
         actuator_delta: float = 1.0,
         actuator_bias: float = 0.0,
-        pantograph_param_scale: dict[str, float] | None = None,
         skip_spans: int = N_SKIP_SPANS,
-        control_freq: float = 100.0,
         action_max: float = 100.0,
         action_rate_weight: float = 0.01,
         action_penalty_weight: float = 0.01,
         max_newton_iter: int = 10,
         record_eval_trajectory: bool = False,
+        history_length: int = 0,
     ):
-        """speed_range_kmh 给 (lo, hi) 即每回合均匀随机。单个速度训练时把它设为 None。"""
         super().__init__()
 
         self.pantograph = pantograph
@@ -62,86 +69,39 @@ class ProcsEnv(gym.Env):
         self.wear_wavelength = float(wear_wavelength)
         self.actuator_delta = float(actuator_delta)
         self.actuator_bias = float(actuator_bias)
-        self.pantograph_param_scale = pantograph_param_scale
         self.skip_spans = skip_spans
         self.action_max = float(action_max)
         self.action_rate_weight = float(action_rate_weight)
         self.action_penalty_weight = float(action_penalty_weight)
         self.max_newton_iter = max_newton_iter
         self.record_eval_trajectory = bool(record_eval_trajectory)
+        self.history_length = parse_history_length(history_length, default=0)
 
-        if not np.isfinite(dt_base) or dt_base <= 0:
-            raise ValueError(f'dt_base must be finite and positive, got {dt_base}')
-        if not np.isfinite(speed_kmh) or speed_kmh <= 0:
-            raise ValueError(f'speed_kmh must be finite and positive, got {speed_kmh}')
-        if not np.isfinite(control_freq) or control_freq <= 0:
-            raise ValueError(f'control_freq must be finite and positive, got {control_freq}')
-        # 一个控制周期内保持同一动作；周期必须是积分步长的整数倍
-        period = 1.0 / float(control_freq)
-        n_inner = int(round(period / float(dt_base)))
-        if n_inner < 1 or not np.isclose(n_inner * float(dt_base), period, rtol=1e-6, atol=0.0):
-            raise ValueError(
-                f'1/control_freq must be a positive integer multiple of dt_base, got control_freq={control_freq}, dt_base={dt_base}'
-            )
-        if not np.isfinite(self.action_max) or self.action_max <= 0:
-            raise ValueError(f'action_max must be finite and positive, got {action_max}')
-        if not np.isfinite(self.action_rate_weight) or self.action_rate_weight < 0:
-            raise ValueError(f'action_rate_weight must be finite and non-negative, got {action_rate_weight}')
-        if not np.isfinite(self.action_penalty_weight) or self.action_penalty_weight < 0:
-            raise ValueError(f'action_penalty_weight must be finite and non-negative, got {action_penalty_weight}')
-        if not np.isfinite(self.actuator_delta) or self.actuator_delta < 0:
-            raise ValueError(f'actuator_delta must be finite and non-negative, got {actuator_delta}')
-        if not np.isfinite(self.actuator_bias):
-            raise ValueError(f'actuator_bias must be finite, got {actuator_bias}')
-        self._validate_range('speed_range_kmh', speed_range_kmh, lower=0.0, inclusive=False)
-
-        self.control_freq = float(control_freq)
-        self.n_inner = n_inner
-
-        # 可观测：y1[m], v1[m/s], a1[m/s²], v_train[m/s], 上一拍归一化指令。接触力不进观测。
-        obs_low = np.array([-1.0, -50.0, -500.0, 0.0, -1.0], dtype=np.float32)
-        obs_high = np.array([1.0, 50.0, 500.0, 120.0, 1.0], dtype=np.float32)
+        frame_low = np.array(
+            [-500.0, -500.0, -500.0, -1.0, 0.0, -self.action_max], dtype=np.float32
+        )
+        frame_high = np.array(
+            [500.0, 500.0, 500.0, 1.0, 120.0, self.action_max], dtype=np.float32
+        )
+        if self.history_length:
+            obs_low = np.tile(frame_low, (self.history_length, 1))
+            obs_high = np.tile(frame_high, (self.history_length, 1))
+        else:
+            obs_low, obs_high = frame_low, frame_high
         self.observation_space = gym.spaces.Box(obs_low, obs_high, dtype=np.float32)
 
         # 动作空间：归一化后 [-1, 1]，映射为 ±action_max N，本步直接施加。
         self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,), dtype=np.float32)
 
-        # 最慢车速，用于估算需要最多的控制步
-        slowest_speed = speed_range_kmh[0] if speed_range_kmh is not None else speed_kmh
-        self.max_episode_steps = self._control_steps_at_speed(float(slowest_speed))
-
         self._core: ProcsCore | None = None
-        self._episode_steps = 0
-        self._episode_return = 0.0
         self._previous_action = 0.0
-
-    @staticmethod
-    def target_contact_force(speed_kmh: float) -> float:
-        return target_contact_force(speed_kmh)
-
-    @staticmethod
-    def _validate_range(
-        name: str,
-        value: tuple[float, float] | None,
-        *,
-        lower: float,
-        inclusive: bool = True,  # 决定下界是大于等于还是严格大于
-    ) -> None:
-        if value is None:
-            return
-        try:
-            lo, hi = value
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f'{name} must be a (lo, hi) pair or None') from exc
-        try:
-            invalid = (
-                not np.isfinite(lo) or not np.isfinite(hi) or lo < lower or (not inclusive and lo <= lower) or lo > hi
-            )
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f'{name} must contain two finite numbers') from exc
-        if invalid:
-            bound = f'>= {lower}' if inclusive else f'> {lower}'
-            raise ValueError(f'{name} must satisfy finite lo {bound} and lo <= hi, got {value}')
+        self.filter_warmup_time_s = np.empty(0, dtype=np.float64)
+        self.filter_warmup_force_n = np.empty(0, dtype=np.float64)
+        self._history = (
+            np.zeros((self.history_length, OBSERVATION_DIM), dtype=np.float32)
+            if self.history_length
+            else None
+        )
 
     def _sample_speed(self) -> float:
         if self.speed_range_kmh is None:
@@ -149,28 +109,78 @@ class ProcsEnv(gym.Env):
         lo, hi = self.speed_range_kmh
         return float(self.np_random.uniform(lo, hi))
 
-    def _control_steps_at_speed(self, speed_kmh: float) -> int:
-        """Return the episode length at a fixed speed without running the simulator."""
-        span_length, n_spans, *_ = rigid_overhead_contact_system_params(
-            self.rigid_overhead_contact_system,
-            self.N_spans,
-        )
-        velocity = speed_kmh / 3.6
-        total_length = span_length * n_spans
-        n_steps = int(np.floor(total_length / velocity / self.dt_base)) + 1
-        positions = velocity * (np.arange(n_steps) * self.dt_base)
-        k_start = int(np.searchsorted(positions, self.skip_spans * span_length, side='left'))
-        k_end = int(np.searchsorted(positions, total_length - self.skip_spans * span_length, side='right'))
-        return math.ceil((k_end - max(1, k_start)) / self.n_inner)
-
     def _observation(self) -> np.ndarray:
         if self._core is None:
-            raise RuntimeError('observation requested before reset()')
-        # [y1, v1, a1, v_train, 上一拍归一化指令]。Fc 留在仿真量里。
+            raise RuntimeError("observation requested before reset()")
         plant = self._core.current_observation().astype(np.float32)
-        return np.concatenate([plant[:4], np.array([self._previous_action], dtype=np.float32)])
+        return np.concatenate(
+            (plant, np.array([self._previous_action], dtype=np.float32))
+        )
 
-    def reset(self, *, seed: int | None = None, options: dict[str, Any] | None = None) -> tuple[np.ndarray, dict]:
+    def _publish(self, frame: np.ndarray) -> np.ndarray:
+        history = self._history
+        if history is None:
+            return frame
+        history = np.roll(history, -1, axis=0)
+        history[-1] = frame
+        self._history = history
+        return history.copy()
+
+    def _install_history(self, frames: list[np.ndarray]) -> np.ndarray:
+        history = self._history
+        if history is None:
+            return self._observation()
+        stacked = np.empty_like(history)
+        if not frames:
+            stacked[:] = self._observation()
+        else:
+            tail = frames[-stacked.shape[0] :]
+            pad = stacked.shape[0] - len(tail)
+            if pad:
+                stacked[:pad] = tail[0]
+            stacked[pad:] = np.stack(tail)
+        self._history = stacked
+        return stacked.copy()
+
+    def _burn_to_window(self) -> list[np.ndarray]:
+        self.filter_warmup_time_s = np.empty(0, dtype=np.float64)
+        self.filter_warmup_force_n = np.empty(0, dtype=np.float64)
+        core = self._core
+        if core is None:
+            raise RuntimeError("burn requested before the simulator exists")
+        burn = core.k_start - 1
+        if burn <= 0:
+            return []
+        if self._history is None:
+            hist = core.advance(burn, 0.0)
+            if self.record_eval_trajectory:
+                self.filter_warmup_time_s = hist["time_s"]
+                self.filter_warmup_force_n = hist["contact_force"]
+            return []
+        keep = min(self.history_length, burn)
+        head = burn - keep
+        frames: list[np.ndarray] = []
+        times: list[np.ndarray] = []
+        forces: list[np.ndarray] = []
+        if head:
+            hist = core.advance(head, 0.0)
+            if self.record_eval_trajectory:
+                times.append(hist["time_s"])
+                forces.append(hist["contact_force"])
+        for _ in range(keep):
+            hist = core.advance(1, 0.0)
+            if self.record_eval_trajectory:
+                times.append(hist["time_s"])
+                forces.append(hist["contact_force"])
+            frames.append(self._observation())
+        if times:
+            self.filter_warmup_time_s = np.concatenate(times)
+            self.filter_warmup_force_n = np.concatenate(forces)
+        return frames
+
+    def reset(
+        self, *, seed: int | None = None, options: dict[str, Any] | None = None
+    ) -> tuple[np.ndarray, dict]:
         super().reset(seed=seed)
         speed = self._sample_speed()
 
@@ -185,144 +195,104 @@ class ProcsEnv(gym.Env):
                 irregularity=self.irregularity,
                 wear_amplitude=self.wear_amplitude,
                 wear_wavelength=self.wear_wavelength,
-                pantograph_param_scale=self.pantograph_param_scale,
                 max_newton_iter=self.max_newton_iter,
                 skip_spans=self.skip_spans,
             )
         else:
-            self._core.reset(speed_kmh=speed)
+            self._core.reset(speed_kmh=speed, wear_amplitude=self.wear_amplitude)
 
-        # 无控制滑行至稳定段起点。
-        burn = self._core.k_start - 1
-        if burn > 0:
-            self._core.advance(burn, 0.0)
-
-        self._episode_steps = 0
-        self._episode_return = 0.0
         self._previous_action = 0.0
-
-        obs = self._observation()
+        obs = self._install_history(self._burn_to_window())
         remaining = self._core.k_end - self._core.k
         info = {
-            'F0_N': float(self._core.F0),
-            'speed_kmh': float(self._core.speed_kmh),
-            'target_Fc_N': self.target_contact_force(self._core.speed_kmh),
-            'n_control_steps': math.ceil(remaining / self.n_inner),
-            'n_inner': int(self.n_inner),
+            "F0_N": float(self._core.F0),
+            "speed_kmh": float(self._core.speed_kmh),
+            "target_Fc_N": target_contact_force(self._core.speed_kmh),
+            "n_control_steps": remaining,
         }
         return obs, info
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict]:
         if self._core is None:
-            raise RuntimeError('step() called before reset()')
+            raise RuntimeError("step() called before reset()")
 
         action = np.asarray(action, dtype=np.float32)
-        if action.size != 1 or not np.isfinite(action).all():
-            raise ValueError('action must contain exactly one finite value')
         normalized_action = float(np.clip(action.reshape(-1)[0], -1.0, 1.0))
         f3 = normalized_action * self.action_max
         u = actuator_force(f3, self.actuator_delta, self.actuator_bias)
 
         try:
-            hist = self._core.advance(self.n_inner, u)
+            hist = self._core.advance(1, u)
         except (FloatingPointError, ValueError):
-            self._previous_action = normalized_action
-            obs = self._observation()
-            if not np.isfinite(obs).all():
-                obs = np.zeros(self.observation_space.shape, dtype=np.float32)
-            self._episode_steps += 1
-            self._episode_return += -DIVERGENCE_PENALTY
-            return (
-                obs,
-                -DIVERGENCE_PENALTY,
-                True,
-                False,
-                {
-                    'diverged': True,
-                    'reason': 'contact_nonconvergence',
-                    'episode_step': self._episode_steps,
-                    'episode_return': self._episode_return,
-                },
-            )
-        fc = hist['contact_force']
-        if hist['n_actual'] == 0:
+            return self._divergence_step(f3)
+
+        if hist["n_actual"] == 0:
             # 这一步没有推进仿真，观测仍对应当前状态和产生它的动作
+            if self._history is not None:
+                return self._history.copy(), 0.0, False, True, {}
             return self._observation(), 0.0, False, True, {}
 
-        # 发散 / NaN：仿真状态已失效，统一终止并给大惩罚（离线 fc=0 不算发散）
-        plant_ok = np.isfinite(self._core.current_observation()).all()
-        if (fc.size and not np.isfinite(fc).all()) or not plant_ok:
-            self._previous_action = normalized_action
-            obs = self._observation()
-            if not plant_ok:
-                obs = np.zeros(self.observation_space.shape, dtype=np.float32)
-            self._episode_steps += 1
-            self._episode_return += -DIVERGENCE_PENALTY
-            return (
-                obs,
-                -DIVERGENCE_PENALTY,
-                True,
-                False,
-                {
-                    'diverged': True,
-                    'reason': 'contact_nonconvergence',
-                    'episode_step': self._episode_steps,
-                    'episode_return': self._episode_return,
-                },
-            )
+        force_n = float(hist["contact_force"][0])
+        signed_n = float(hist["contact_force_signed"][0])
+        if not (
+            np.isfinite(force_n)
+            and np.isfinite(self._core.current_observation()).all()
+        ):
+            return self._divergence_step(f3)
 
-        target_force = self.target_contact_force(self._core.speed_kmh)
-        n_actual = int(hist['n_actual'])
-        mean_fc = float(fc.mean())
-        # 接触力项用这一窗每个样本对目标的相对平方，等于步均值项加窗内方差。
-        track_error = float(((mean_fc - target_force) / target_force) ** 2)
-        force_mse = float(np.mean(((fc - target_force) / target_force) ** 2))
-        n_loss = int((fc <= 0.0).sum())  # 离线步数，只进统计
-        loss_fraction = n_loss / n_actual
-        # 单边接触把力截断在 0。分离深度用弹簧力 KS*间隙，只在为负时按相对深度平方扣。
-        signed = hist['contact_force_signed']
-        loss_penalty = float(np.mean((np.minimum(signed, 0.0) / target_force) ** 2))
-        action_penalty = self.action_penalty_weight * normalized_action**2
-        action_delta = normalized_action - self._previous_action
-        action_rate_penalty = self.action_rate_weight * action_delta**2
+        # reward function
+        target_force = target_contact_force(self._core.speed_kmh)
+        force_mse = (force_n - target_force) ** 2
+        loss_penalty = min(signed_n, 0.0) ** 2
+        limit_penalty = force_limit_penalty(force_n, self._core.speed_kmh)
+        action_penalty = self.action_penalty_weight * (
+            (self.action_max * normalized_action) ** 2
+        )
+        action_delta = f3 - self._previous_action
+        action_rate_penalty = self.action_rate_weight * (action_delta**2)
 
-        reward = -(force_mse + loss_penalty + action_penalty + action_rate_penalty)
+        reward = -(
+            force_mse
+            + loss_penalty
+            + limit_penalty
+            + action_penalty
+            + action_rate_penalty
+        )
 
-        self._previous_action = normalized_action
-        obs = self._observation()
+        self._previous_action = f3
+        obs = self._publish(self._observation())
 
         terminated = False
         truncated = self._core.done()
 
-        self._episode_steps += 1
-        self._episode_return += reward
-
         info = {
-            'mean_Fc_N': mean_fc,
-            'track_error': track_error,
-            'force_mse': force_mse,
-            'loss_fraction': loss_fraction,
-            'action_penalty': action_penalty,
-            'signed_Fc_N': signed.astype(np.float64, copy=False),
-            'n_loss': n_loss,
-            'f3_N': f3,
-            'applied_action': normalized_action,
-            'u_N': u,
-            'n_inner_actual': n_actual,
-            'target_Fc_N': target_force,
-            'action_rate_penalty': action_rate_penalty,
-            'episode_step': self._episode_steps,
-            'episode_return': self._episode_return,
+            "force_mse": force_mse,
+            "force_limit_penalty": limit_penalty,
+            "action_penalty": action_penalty,
+            "action_rate_penalty": action_rate_penalty,
         }
         if self.record_eval_trajectory:
-            info['trajectory_time_s'] = hist['time_s']
-            info['trajectory_position_m'] = hist['position_m']
-            info['trajectory_contact_force_N'] = fc.astype(np.float64, copy=False)
-            info['trajectory_control_force_N'] = np.full(n_actual, u, dtype=np.float64)
+            info["trajectory_time_s"] = hist["time_s"]
+            info["trajectory_position_m"] = hist["position_m"]
+            info["trajectory_contact_force_N"] = hist["contact_force"].astype(
+                np.float64, copy=False
+            )
+            info["trajectory_control_force_N"] = np.array([u], dtype=np.float64)
         return obs, float(reward), terminated, truncated, info
 
-    def render(self) -> None:
-        return None
+    def _divergence_step(self, f3: float):
+        self._previous_action = f3
+        frame = self._observation()
+        if not np.isfinite(frame).all():
+            frame = np.zeros_like(frame)
+        obs = self._publish(frame)
+        return (
+            obs,
+            -DIVERGENCE_PENALTY,
+            True,
+            False,
+            {"diverged": True, "reason": "contact_nonconvergence"},
+        )
 
     def close(self) -> None:
         return None
@@ -331,8 +301,4 @@ class ProcsEnv(gym.Env):
 def parse_history_length(value, *, default: int = 0) -> int:
     if value is None:
         return default
-    if type(value) is not int:
-        raise TypeError(f'history_length must be a non-negative integer or None, got {type(value).__name__}: {value!r}')
-    if value < 0:
-        raise ValueError(f'history_length must be non-negative, got {value}')
-    return value
+    return int(value)

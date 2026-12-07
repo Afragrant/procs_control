@@ -19,7 +19,7 @@ if __name__ == '__main__':
         os.environ.setdefault(_key, '1')
 
 from env import close_envs, make_envs
-from env.procs_env import parse_history_length
+from env.procs_env import OBSERVATION_DIM, parse_history_length
 from utils.config import load_config
 from utils.run_utils import (
     add_robustness_arguments,
@@ -54,7 +54,7 @@ def require_history_length(config) -> int:
 def observation_shape(history_length: int) -> tuple[int, ...]:
     if history_length <= 0:
         raise ValueError(f'history_length must be positive, got {history_length}')
-    return (history_length, 5)
+    return (history_length, OBSERVATION_DIM)
 
 
 def run(
@@ -120,7 +120,7 @@ def run(
     sac_agent = None
     try:
         assert_spaces(envs, obs_shape=observation_shape(history_length))
-        from algorithm.SAC import SACAgent
+        from algorithm.LSTM_SAC.LSTM_SAC import SACAgent
 
         agent = SACAgent(config, envs)
         print_device(agent)
@@ -148,8 +148,12 @@ def run(
                 sac_history_length = require_history_length(sac_config)
                 sac_envs = make_envs(sac_config)
                 try:
-                    assert_spaces(sac_envs, obs_shape=(sac_history_length, 5))
-                    sac_agent = SACAgent(sac_config, sac_envs)
+                    assert_spaces(
+                        sac_envs, obs_shape=(sac_history_length, OBSERVATION_DIM)
+                    )
+                    from algorithm.MLP_SAC.MLP_SAC import SACAgent as MLPSACAgent
+
+                    sac_agent = MLPSACAgent(sac_config, sac_envs)
                     sac_load_dir, sac_load_name = sac_model_load
                     sac_agent.load_model(sac_load_dir, sac_load_name)
                 finally:

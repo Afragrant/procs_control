@@ -18,7 +18,7 @@ if __name__ == '__main__':
         os.environ.setdefault(_key, '1')
 
 from env import close_envs, make_envs
-from env.procs_env import parse_history_length
+from env.procs_env import OBSERVATION_DIM, parse_history_length
 from utils.config import load_config
 from utils.run_utils import (
     add_robustness_arguments,
@@ -106,8 +106,8 @@ def run(
     envs = make_envs(config)
     agent = None
     try:
-        assert_spaces(envs, obs_shape=(history_length, 5))
-        from algorithm.SAC import SACAgent
+        assert_spaces(envs, obs_shape=(history_length, OBSERVATION_DIM))
+        from algorithm.MLP_SAC.MLP_SAC import SACAgent
 
         agent = SACAgent(config, envs)
         print_device(agent)

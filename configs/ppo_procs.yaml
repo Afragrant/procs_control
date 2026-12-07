@@ -4,64 +4,51 @@ vectorize: "SubprocVecEnv"
 env_kwargs:
   pantograph: 1
   speed_kmh: 200.0
-  # DSA380。每回合在 [200, 240] km/h 均匀采样。评估和选模都用 200/220/240。
-  speed_range_kmh: [200.0, 240.0]
-  dt_base: 1.0e-4
-  control_freq: 100.0
+  speed_range_kmh: [180.0, 220.0]
+  dt_base: 1.0e-3
   action_max: 100.0
   action_rate_weight: 0.01
   action_penalty_weight: 0.01
   wear_amplitude: 0.001
   wear_wavelength: 0.6
   irregularity: false
-  # 0：不堆叠帧。观测是当前 y1, v1, a1, v_train, a_{t-1}。
   history_length: 0
 
-# 标准前馈网络：actor 和 critic 各自从当前观测直接映射，没有单独的编码器。
-# 各三层隐藏层，宽度 256。
-# actor：观测 → 256 → 256 → 256 → (loc, scale)
-# critic：观测 → 256 → 256 → 256 → V
 actor_hidden_size: [256, 256, 256]
 critic_hidden_size: [256, 256, 256]
 activation: "relu"
 
 seed: 1
 parallels: 4
-# 每个环境采 128 步再更新。4 个环境一共 512 条转移。
-rollout_steps: 128
-# 打乱后的小批量大小。
+
+rollout_steps: 1280
+
 batch_size: 64
-# 同一段 rollout 最多更新 4 轮。再多轮会把标准差收到底，而 KL 还没到早停线。
+
 n_epochs: 4
-# Schulman 近似 KL：mean(r - 1 - log r)，每一项都 ≥ 0。
-# 本段小批量的均值一旦超过它，这一步和剩下的 epoch 都不再更新。0 表示跑满 n_epochs。
+
 target_kl: 0.02
-# 损失里 log(π_new/π_old) 的数值上限。PPO 的乐观分支仍由 clip_epsilon 裁剪。
-# 2 把悲观分支的比率限在 e^2，避免个别样本把策略损失打到 1e7。
+
 log_ratio_clip: 2.0
 learning_rate_actor: 0.0003
 learning_rate_critic: 0.0003
-gamma: 0.99
-gae_lambda: 0.95
+gamma: 0.9989955
+gae_lambda: 0.9948838
 clip_epsilon: 0.2
 clip_value: false
-# 优势标准化以后策略梯度是 1 的量级，0.01 压不住标准差收缩。
 entropy_coeff: 0.05
 critic_coeff: 0.5
 normalize_advantage: true
-
-running_steps: 500000
+running_steps: 5000000
 
 use_grad_clip: True
 grad_clip_norm: 0.5
 use_obsnorm: True
-obsnorm_range: 5
+obsnorm_range: 10
 
 device: "cuda:0"
 test_mode: False
-# 选模分数是各入选速度上 (σ20 相对零控比值 + 0–20 Hz 带功率相对零控比值) / 2 再平均。
-# 合格线：带功率严格低于零控，σ20 不高于零控，|mean(Fc)-F*|/F* ≤ 0.05。
 bias_gate: 0.05
-eval_interval: 25000
+eval_interval: 250000
 log_dir: "logs/ppo/dsa380/"
 model_dir: "models/ppo/dsa380/"
