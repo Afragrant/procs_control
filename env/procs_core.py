@@ -5,7 +5,7 @@ PANTOGRAPH = 1  # 1 = DSA380; 2 = DSA250; 3 = TSG18F
 RIGID_OVERHEAD_CONTACT_SYSTEM = 1
 SPEED_KMH = 200  # [km/h]
 NM = 200
-DT_BASE = 1e-3  # [s]，积分步长，也是控制步长
+DT_BASE = 1e-3  # [s]，物理积分步长；控制周期由环境的 frame_skip 决定
 G = 9.8  # [m/s²]
 
 # KS 为受电弓–接触网之间的接触弹簧刚度

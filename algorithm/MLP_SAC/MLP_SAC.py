@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 
@@ -92,9 +93,24 @@ class SACLearner:
         )
         return batch
 
+    def _require_finite_losses(self, out) -> None:
+        checks = {
+            "Qloss": out["loss_qvalue"],
+            "Ploss": out["loss_actor"],
+            "entropy": out["entropy"],
+        }
+        if self.use_automatic_entropy_tuning:
+            checks["alpha"] = out["alpha"]
+        for key, tensor in checks.items():
+            value = float(tensor.detach())
+            if not math.isfinite(value):
+                raise RuntimeError(f"non-finite {key}: {value}")
+
     def update(self, batch, *, update_actor: bool = True) -> dict[str, float]:
         batch = self._normalize_batch(batch.to(self.device))
         out = self.loss_module(batch)
+        # 先拦住非有限损失，避免把 inf/nan 写进网络。
+        self._require_finite_losses(out)
 
         if update_actor:
             self.optimizer["actor"].zero_grad()
@@ -266,7 +282,14 @@ class SACAgent:
                 for _ in range(n_epochs):
                     sample = self.replay_buffer.sample()
                     update_actor = critic_updates % actor_update_interval == 0
-                    info = self.learner.update(sample, update_actor=update_actor)
+                    try:
+                        info = self.learner.update(sample, update_actor=update_actor)
+                    except RuntimeError as exc:
+                        if str(exc).startswith("non-finite "):
+                            raise RuntimeError(
+                                f"{exc} at step {self.current_step}"
+                            ) from exc
+                        raise
                     critic_updates += 1
                     for key, value in info.items():
                         self.writer.add_scalar(f"train/{key}", value, self.current_step)

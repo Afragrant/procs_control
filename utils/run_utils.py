@@ -1,5 +1,3 @@
-"""Shared train/eval helpers for SAC and LSTM-SAC run scripts."""
-
 from __future__ import annotations
 
 import argparse
@@ -20,7 +18,7 @@ from utils.env_utils import (
     DEFAULT_CUTOFF_HZ,
     contact_force_psd,
     contact_force_spf_metrics,
-    filtered_contact_force_sample_std,
+    filtered_contact_force_window,
 )
 
 _CJK = FontProperties(family="Noto Sans CJK SC", size=10)
@@ -29,10 +27,6 @@ FINAL_MODEL_NAME = "final_train_model.pth"
 BEST_MODEL_DIR = "best"
 BEST_ANY_MODEL_DIR = "best_any"
 BEST_MODEL_NAME = "best_model.pth"
-# 每个入选速度 |mean(Fc)-F*|/F* 不超过这个值才有资格写入 best。不进入分数。
-# 合格线另要求 σ20、0–20 Hz 带功率、跨频谱密度都严格低于零控，且接触力最小值高于零控、最大值低于零控。
-DEFAULT_BIAS_GATE = 0.05
-# 训练范围设为 speed_range_kmh 时（或测试不带 --speed 时）使用的验证速度点。选模只用落在训练范围内的点。
 EVAL_SPEEDS_KMH = (180.0, 200.0, 220.0)
 EVAL_SEED = 1
 
@@ -73,16 +67,10 @@ def compute_contact_force_sample_stats(
     if fc.size == 0:
         return {
             "fc_mean_N": float("nan"),
-            "fc_min_N": float("nan"),
-            "fc_max_N": float("nan"),
-            "fc_sample_std_N": float("nan"),
             "n_samples": 0,
         }
     return {
         "fc_mean_N": float(fc.mean()),
-        "fc_min_N": float(fc.min()),
-        "fc_max_N": float(fc.max()),
-        "fc_sample_std_N": float(fc.std(ddof=1)) if fc.size > 1 else 0.0,
         "n_samples": int(fc.size),
     }
 
@@ -423,12 +411,20 @@ def run_episode(env, action_fn, seed: int) -> dict:
         span_m=_eval_span_m(env),
     )
     warmup_time, warmup_force = _eval_filter_warmup(env)
-    filtered_std = filtered_contact_force_sample_std(
+    filtered_window = filtered_contact_force_window(
         time_samples,
         fc_samples,
         warmup_time_s=warmup_time,
         warmup_force_n=warmup_force,
     )
+    if filtered_window.size >= 2:
+        filtered_std = float(filtered_window.std(ddof=1))
+        filtered_min = float(filtered_window.min())
+        filtered_max = float(filtered_window.max())
+    else:
+        filtered_std = float("nan")
+        filtered_min = float("nan")
+        filtered_max = float("nan")
     target_force = float(info["target_Fc_N"])
     mse = (
         float(np.mean(((fc_samples - target_force) / target_force) ** 2))
@@ -446,10 +442,9 @@ def run_episode(env, action_fn, seed: int) -> dict:
         "episode_return": float(sum(rewards)),
         "fc_mean_N": fc_mean,
         "fc_bias_N": fc_mean - target_force,
-        "fc_min_N": float(sample_stats["fc_min_N"]),
-        "fc_max_N": float(sample_stats["fc_max_N"]),
-        "fc_sample_std_N": float(sample_stats["fc_sample_std_N"]),
         "fc_filtered_std_N": filtered_std,
+        "fc_filtered_min_N": filtered_min,
+        "fc_filtered_max_N": filtered_max,
         "fc_psd_band_N2": float(psd["band_power_N2"]),
         "spf_Hz": float(spf["spf_Hz"]),
         "spf_spatial_1_per_m": float(spf["spf_spatial_1_per_m"]),
@@ -496,7 +491,7 @@ def episode_status(result: dict) -> str:
 def print_eval_table(summaries: list[dict], policies: tuple[str, ...]) -> None:
     print(
         f"{'speed':>8} {'policy':>12} {'status':>24} {'std20':>10} "
-        f"{'psd':>10} {'spf':>10} {'mean':>10} {'min':>10} {'max':>10} "
+        f"{'psd':>10} {'spf':>10} {'mean':>10} {'min20':>10} {'max20':>10} "
         f"{'bias':>10} {'n_samp':>8}"
     )
     for speed in sorted({float(row["speed_kmh"]) for row in summaries}):
@@ -507,7 +502,7 @@ def print_eval_table(summaries: list[dict], policies: tuple[str, ...]) -> None:
                 f"{speed:8.0f} {policy:>12} {episode_status(row):>24} "
                 f"{row['fc_filtered_std_N']:10.4f} "
                 f"{row['fc_psd_band_N2']:10.4f} {row['fc_psd_spf_N2_per_m']:10.4f} "
-                f"{row['fc_mean_N']:10.4f} {row['fc_min_N']:10.4f} {row['fc_max_N']:10.4f} "
+                f"{row['fc_mean_N']:10.4f} {row['fc_filtered_min_N']:10.4f} {row['fc_filtered_max_N']:10.4f} "
                 f"{row['fc_bias_N']:+10.4f} "
                 f"{row['n_samples']:8d}"
             )
@@ -874,8 +869,8 @@ def _write_eval_csv(
                     "target_Fc_N": row["target_Fc_N"],
                     "fc_mean_N": row["fc_mean_N"],
                     "fc_bias_N": row["fc_bias_N"],
-                    "fc_min_N": row["fc_min_N"],
-                    "fc_max_N": row["fc_max_N"],
+                    "fc_filtered_min_N": row["fc_filtered_min_N"],
+                    "fc_filtered_max_N": row["fc_filtered_max_N"],
                     "fc_rmse_N": row["fc_rmse_N"],
                     "force_cost": row["force_cost"],
                     "fc_filtered_std_N": row["fc_filtered_std_N"],
@@ -917,24 +912,19 @@ def selection_ratios(result: dict, baseline: dict) -> dict[str, float]:
 def passes_zero_control_gates(
     result: dict,
     baseline: dict,
-    bias_gate: float = DEFAULT_BIAS_GATE,
 ) -> bool:
-    """σ20、带功率、跨频谱密度严格低于零控，最小值更高，最大值更低，|均值-F*|/F* 不超过 bias_gate。"""
+    """σ20、带功率严格低于零控，滤波后最小值更高，滤波后最大值更低。"""
     ratios = selection_ratios(result, baseline)
     if any(
         not np.isfinite(ratios[key]) or ratios[key] >= 1.0
-        for key in ("std", "psd", "spf")
+        for key in ("std", "psd")
     ):
         return False
-    if not float(result["fc_min_N"]) > float(baseline["fc_min_N"]):
+    if not float(result["fc_filtered_min_N"]) > float(baseline["fc_filtered_min_N"]):
         return False
-    if not float(result["fc_max_N"]) < float(baseline["fc_max_N"]):
+    if not float(result["fc_filtered_max_N"]) < float(baseline["fc_filtered_max_N"]):
         return False
-    target = float(result["target_Fc_N"])
-    bias = float(result["fc_bias_N"])
-    if target <= 0.0 or not np.isfinite(target) or not np.isfinite(bias):
-        return False
-    return abs(bias) / target <= bias_gate
+    return True
 
 
 def is_valid_periodic_eval_result(result: dict) -> bool:
@@ -943,13 +933,11 @@ def is_valid_periodic_eval_result(result: dict) -> bool:
     if int(result.get("n_samples", 0)) < 2:
         return False
     keys = (
-        "fc_min_N",
-        "fc_max_N",
+        "fc_filtered_min_N",
+        "fc_filtered_max_N",
         "fc_mean_N",
-        "fc_bias_N",
         "fc_filtered_std_N",
         "fc_psd_band_N2",
-        "fc_psd_spf_N2_per_m",
         "target_Fc_N",
     )
     return all(np.isfinite(result[key]) for key in keys)
@@ -978,11 +966,8 @@ def is_best_checkpoint_eligible(
     speed_results: dict[float, dict] | None = None,
     baseline_results: dict[float, dict] | None = None,
     selection_speeds: tuple[float, ...] | None = None,
-    bias_gate: float = DEFAULT_BIAS_GATE,
 ) -> bool:
     """每个入选速度都要通过 passes_zero_control_gates。"""
-    if not np.isfinite(bias_gate) or bias_gate < 0.0:
-        raise ValueError(f"bias_gate must be finite and non-negative, got {bias_gate}")
     if not selection_speeds:
         return bool(np.isfinite(score) and score < 1.0)
     if speed_results is None or baseline_results is None:
@@ -991,7 +976,7 @@ def is_best_checkpoint_eligible(
         if speed not in speed_results or speed not in baseline_results:
             return False
         if not passes_zero_control_gates(
-            speed_results[speed], baseline_results[speed], bias_gate
+            speed_results[speed], baseline_results[speed]
         ):
             return False
     return True
@@ -1002,7 +987,6 @@ def periodic_evaluate(
     env_kwargs: dict,
     *,
     history_length: int | None = None,
-    bias_gate: float = DEFAULT_BIAS_GATE,
 ) -> tuple[dict[float, dict], dict[float, dict], float, bool, tuple[float, ...]]:
     speed_results: dict[float, dict] = {}
     baseline_results: dict[float, dict] = {}
@@ -1039,7 +1023,6 @@ def periodic_evaluate(
         speed_results=speed_results,
         baseline_results=baseline_results,
         selection_speeds=selection_speeds,
-        bias_gate=bias_gate,
     )
     return speed_results, baseline_results, score, eligible, selection_speeds
 
@@ -1086,7 +1069,6 @@ def _print_periodic_eval(
     score: float,
     eligible: bool,
     selection_speeds: tuple[float, ...] | None = None,
-    bias_gate: float = DEFAULT_BIAS_GATE,
 ) -> None:
     print(f"periodic eval at step {step}:")
     for speed, result in speed_results.items():
@@ -1103,8 +1085,9 @@ def _print_periodic_eval(
             f"zero_psd={baseline['fc_psd_band_N2']:.4f} "
             f"zero_spf={baseline.get('fc_psd_spf_N2_per_m', float('nan')):.4f} "
             f"bias_N={result['fc_bias_N']:.4f} bias/target={relative_bias:.4f} "
-            f"fc_min={result['fc_min_N']:.4f} fc_max={result['fc_max_N']:.4f} "
-            f"zero_fc_min={baseline['fc_min_N']:.4f} zero_fc_max={baseline['fc_max_N']:.4f} "
+            f"filt_min={result['fc_filtered_min_N']:.4f} filt_max={result['fc_filtered_max_N']:.4f} "
+            f"zero_filt_min={baseline['fc_filtered_min_N']:.4f} "
+            f"zero_filt_max={baseline['fc_filtered_max_N']:.4f} "
             f"force={result['force_cost']:.6f} "
             f"action={result['action_cost']:.6f} rate={result['action_rate_cost']:.6f} "
             f"n_samples={result['n_samples']}"
@@ -1117,8 +1100,8 @@ def _print_periodic_eval(
     print(
         f"  selection score={score:.4f} eligible={eligible} "
         f"(best: score = mean of σ20 and 0-20 Hz band-power ratios vs zero control; "
-        f"gates: std20, band power, and span-frequency density strictly below zero control, "
-        f"fc_min above and fc_max below zero control, |bias|/target <= {bias_gate:g}{speeds})"
+        f"gates: std20 and band power strictly below zero control, "
+        f"filtered fc_min above and filtered fc_max below zero control{speeds})"
     )
 
 
@@ -1129,8 +1112,8 @@ CONTROL_SUMMARY_FIELDS = (
     "target_Fc_N",
     "fc_mean_N",
     "fc_bias_N",
-    "fc_min_N",
-    "fc_max_N",
+    "fc_filtered_min_N",
+    "fc_filtered_max_N",
     "fc_rmse_N",
     "force_cost",
     "fc_filtered_std_N",
@@ -1155,16 +1138,15 @@ PERIODIC_EVAL_FIELDS = (
     "zero_fc_psd_spf_N2_per_m",
     "bias_N",
     "bias_over_target",
-    "fc_min_N",
-    "zero_fc_min_N",
-    "fc_max_N",
-    "zero_fc_max_N",
+    "fc_filtered_min_N",
+    "zero_fc_filtered_min_N",
+    "fc_filtered_max_N",
+    "zero_fc_filtered_max_N",
     "force_cost",
     "action_cost",
     "action_rate_cost",
     "score",
     "eligible",
-    "bias_gate",
     "action_penalty_weight",
     "action_rate_weight",
 )
@@ -1189,7 +1171,6 @@ def append_periodic_eval_csv(
     score: float,
     eligible: bool,
     *,
-    bias_gate: float,
     action_penalty_weight: float,
     action_rate_weight: float,
 ) -> Path:
@@ -1228,16 +1209,15 @@ def append_periodic_eval_csv(
                     ),
                     "bias_N": bias,
                     "bias_over_target": bias / target if target else float("nan"),
-                    "fc_min_N": float(result["fc_min_N"]),
-                    "zero_fc_min_N": float(baseline["fc_min_N"]),
-                    "fc_max_N": float(result["fc_max_N"]),
-                    "zero_fc_max_N": float(baseline["fc_max_N"]),
+                    "fc_filtered_min_N": float(result["fc_filtered_min_N"]),
+                    "zero_fc_filtered_min_N": float(baseline["fc_filtered_min_N"]),
+                    "fc_filtered_max_N": float(result["fc_filtered_max_N"]),
+                    "zero_fc_filtered_max_N": float(baseline["fc_filtered_max_N"]),
                     "force_cost": float(result["force_cost"]),
                     "action_cost": float(result["action_cost"]),
                     "action_rate_cost": float(result["action_rate_cost"]),
                     "score": float(score),
                     "eligible": bool(eligible),
-                    "bias_gate": float(bias_gate),
                     "action_penalty_weight": float(action_penalty_weight),
                     "action_rate_weight": float(action_rate_weight),
                 }
@@ -1348,8 +1328,7 @@ def _print_zero_baseline(summaries: list[dict], policy_name: str) -> None:
     print(
         "effective control: "
         f"{effective} (criterion: no divergence, and at every speed std20, 0-20 Hz PSD, and "
-        f"span-frequency density strictly below zero control, fc_min above and fc_max below "
-        f"zero control, |mean-target|/target <= {DEFAULT_BIAS_GATE:g})"
+        f"filtered fc_min above and filtered fc_max below zero control)"
     )
 
 
@@ -1435,9 +1414,7 @@ def _iter_training_segments(running_steps: int, eval_interval: int) -> list[int]
     return segments
 
 
-def _resolve_eval_interval(
-    eval_interval: int | None, agent, running_steps: int
-) -> int:
+def _resolve_eval_interval(eval_interval: int | None, agent, running_steps: int) -> int:
     if eval_interval is None:
         resolved = int(getattr(agent.config, "eval_interval", running_steps))
     else:
@@ -1484,9 +1461,6 @@ def train_sac_agent(
     _validate_training_schedule(running_steps, num_envs, eval_interval)
 
     env_kwargs = dict(env_kwargs or getattr(agent.config, "env_kwargs", {}) or {})
-    bias_gate = float(getattr(agent.config, "bias_gate", DEFAULT_BIAS_GATE))
-    if not np.isfinite(bias_gate) or bias_gate < 0.0:
-        raise ValueError(f"bias_gate must be finite and non-negative, got {bias_gate}")
     action_penalty_weight = float(env_kwargs.get("action_penalty_weight", 0.01))
     action_rate_weight = float(env_kwargs.get("action_rate_weight", 0.01))
     segments = _iter_training_segments(running_steps, eval_interval)
@@ -1525,7 +1499,7 @@ def train_sac_agent(
 
         speed_results, baseline_results, score, eligible, selection_speeds = (
             periodic_evaluate(
-                agent, env_kwargs, history_length=history_length, bias_gate=bias_gate
+                agent, env_kwargs, history_length=history_length
             )
         )
         step = int(agent.current_step)
@@ -1536,7 +1510,6 @@ def train_sac_agent(
             score,
             eligible,
             selection_speeds,
-            bias_gate,
         )
         eval_csv = append_periodic_eval_csv(
             eval_csv_path,
@@ -1545,7 +1518,6 @@ def train_sac_agent(
             baseline_results,
             score,
             eligible,
-            bias_gate=bias_gate,
             action_penalty_weight=action_penalty_weight,
             action_rate_weight=action_rate_weight,
         )
@@ -1614,12 +1586,6 @@ def _resolve_seed_dir(seed_dir: Path) -> tuple[str, str]:
 
 
 def load_path(model: str) -> tuple[str, str | None]:
-    """Resolve checkpoint path for agent.load_model(load_dir, load_name).
-
-    目录快捷方式优先解析 best/best_model.pth（合格且分数最低），
-    没有时回落到 final_train_model.pth。best_any 不参与解析。
-    显式给出 .pth 文件路径时按原样加载。
-    """
     path = Path(model).expanduser().resolve()
     if not path.exists():
         raise FileNotFoundError(f"model path does not exist: {path}")

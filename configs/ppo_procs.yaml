@@ -6,6 +6,7 @@ env_kwargs:
   speed_kmh: 200.0
   speed_range_kmh: [180.0, 220.0]
   dt_base: 1.0e-3
+  frame_skip: 10
   action_max: 100.0
   action_rate_weight: 0.01
   action_penalty_weight: 0.01
@@ -48,7 +49,6 @@ obsnorm_range: 10
 
 device: "cuda:0"
 test_mode: False
-bias_gate: 0.05
 eval_interval: 250000
 log_dir: "logs/ppo/dsa380/"
 model_dir: "models/ppo/dsa380/"

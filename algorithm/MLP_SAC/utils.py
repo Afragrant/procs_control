@@ -12,7 +12,9 @@ from torchrl.modules import ProbabilisticActor, TanhNormal
 
 OBS_NORM_EPS = 1e-8
 OBS_NORMED_KEY = "observation_normed"
-LOG_STD_MIN = -20.0
+# TanhNormal 在动作贴近 ±1 且标准差过小时，log_prob 会到 -1e6 以下。
+# 下限 -5 对应标准差约 0.0067；再配合 tanh_loc，把均值限制在 (-5, 5)。
+LOG_STD_MIN = -5.0
 LOG_STD_MAX = 2.0
 
 
@@ -235,7 +237,7 @@ def build_actor(
         in_keys=["loc", "scale"],
         module=TensorDictModule(body, in_keys=[OBS_NORMED_KEY], out_keys=["loc", "scale"]),
         distribution_class=TanhNormal,
-        distribution_kwargs={"low": -1.0, "high": 1.0, "tanh_loc": False},
+        distribution_kwargs={"low": -1.0, "high": 1.0, "tanh_loc": True},
         return_log_prob=False,
     )
 

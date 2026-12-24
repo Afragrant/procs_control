@@ -11,7 +11,7 @@ if str(ROOT) not in sys.path:
 CONFIG_PATH = ROOT / "configs/pid_procs.yaml"
 
 from control import EstimatedForcePID
-from env.procs_core import DT_BASE
+from env.procs_env import control_dt
 from utils.config import load_config
 from utils.run_utils import (
     add_robustness_arguments,
@@ -54,7 +54,7 @@ def run(
     controller = EstimatedForcePID(
         pantograph=int(env_kwargs.get("pantograph", 1)),
         action_max=float(env_kwargs.get("action_max", 100.0)),
-        dt=float(env_kwargs.get("dt_base", DT_BASE)),
+        dt=control_dt(env_kwargs),
         kp=config.kp,
         ki=config.ki,
         kd=config.kd,
