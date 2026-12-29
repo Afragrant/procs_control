@@ -1,32 +1,32 @@
-"""MLP-SAC：历史窗口观测上的 SAC 训练与评估。"""
-
 from __future__ import annotations
 
 import math
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
 import torch
-from tensordict import TensorDict
+from tensordict import TensorDict, TensorDictBase
 from tensordict.nn import TensorDictSequential
 from torch import nn
 from torch.utils.tensorboard import SummaryWriter
 from torchrl.collectors import Collector
-from torchrl.data import LazyTensorStorage, ReplayBuffer
 from torchrl.envs import EnvBase
 from torchrl.envs.utils import ExplorationType, set_exploration_type
 from torchrl.objectives import SACLoss, SoftUpdate
 
 from .utils import (
     OBS_NORMED_KEY,
+    HistoryFrameReplay,
     RunningObsNorm,
+    _require_tensor,
     build_actor,
     build_obs_norm_layer,
     build_qvalue,
 )
 
-LOSS_FUNCTION = "l2"
+LOSS_FUNCTION = "smooth_l1"
 
 
 def resolve_target_entropy(config, action_dim: int) -> float:
@@ -87,9 +87,11 @@ class SACLearner:
     def _normalize_batch(self, batch: TensorDict) -> TensorDict:
         if self.obs_norm is None:
             return batch
-        batch[OBS_NORMED_KEY] = self.obs_norm.normalize(batch["observation"])
+        batch[OBS_NORMED_KEY] = self.obs_norm.normalize(
+            _require_tensor(batch["observation"], "observation")
+        )
         batch["next", OBS_NORMED_KEY] = self.obs_norm.normalize(
-            batch["next", "observation"]
+            _require_tensor(batch["next", "observation"], "next observation")
         )
         return batch
 
@@ -194,7 +196,7 @@ class SACAgent:
         if envs is None:
             raise ValueError("SACAgent requires envs to read observation/action specs")
         self.envs = envs
-        self.num_envs = int(envs.num_workers)
+        self.num_envs = int(envs.numel())
         self.obs_shape = tuple(envs.observation_spec_unbatched["observation"].shape)
         self.action_dim = int(envs.action_spec_unbatched.shape[-1])
 
@@ -213,18 +215,20 @@ class SACAgent:
         )
         self.policy = self.learner.actor
         self.collector_policy = TensorDictSequential(
-            build_obs_norm_layer(self.obs_norm),
-            self.policy,
+            [
+                build_obs_norm_layer(self.obs_norm),
+                self.policy,
+            ]
         )
 
-        self.replay_buffer = ReplayBuffer(
-            storage=LazyTensorStorage(
-                int(config.buffer_size), device=torch.device("cpu")
-            ),
+        self.replay_buffer = HistoryFrameReplay(
+            capacity=int(config.buffer_size),
             batch_size=int(config.batch_size),
+            history_length=int(self.obs_shape[0]),
+            obs_dim=int(self.obs_shape[-1]),
         )
         self._collector: Collector | None = None
-        self._collector_iter = None
+        self._collector_iter: Iterator[TensorDictBase] | None = None
         self.current_step = 0
         self._vec_steps = 0
         self._episode_return = np.zeros(self.num_envs, dtype=np.float64)
@@ -266,14 +270,21 @@ class SACAgent:
         critic_updates = 0
 
         while collected_vec_steps < vec_steps:
-            data = next(self._collector_iter)
+            collector_iter = self._collector_iter
+            if collector_iter is None:
+                raise RuntimeError("collector is not initialized")
+            data = next(collector_iter)
+            if not isinstance(data, TensorDict):
+                raise TypeError(
+                    f"collector batch must be a TensorDict, got {type(data).__name__}"
+                )
             collected_vec_steps += 1
             self.current_step += data.numel()
             self._vec_steps += 1
             self._record_episode_returns(data)
 
-            self.obs_norm.update(data["observation"])
-            self.replay_buffer.extend(data.exclude(OBS_NORMED_KEY))
+            self.obs_norm.update(_require_tensor(data["observation"], "observation"))
+            self.replay_buffer.extend(data)
 
             if (
                 self.current_step >= start_training

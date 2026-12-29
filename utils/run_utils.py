@@ -29,6 +29,7 @@ BEST_ANY_MODEL_DIR = "best_any"
 BEST_MODEL_NAME = "best_model.pth"
 EVAL_SPEEDS_KMH = (180.0, 200.0, 220.0)
 EVAL_SEED = 1
+PERIODIC_EVAL_SEEDS = (1, 101, 202)
 
 TRAJECTORY_FIELDS = (
     "speed_kmh",
@@ -403,6 +404,14 @@ def run_episode(env, action_fn, seed: int) -> dict:
     fc_samples = np.asarray(trajectory["contact_force_N"], dtype=np.float64)
     time_samples = np.asarray(trajectory["time_s"], dtype=np.float64)
     sample_stats = compute_contact_force_sample_stats(fc_samples)
+    if fc_samples.size >= 2:
+        raw_std = float(fc_samples.std(ddof=1))
+        raw_min = float(fc_samples.min())
+        raw_max = float(fc_samples.max())
+    else:
+        raw_std = float("nan")
+        raw_min = float("nan")
+        raw_max = float("nan")
     psd = contact_force_psd(time_samples, fc_samples)
     spf = contact_force_spf_metrics(
         psd["freq_Hz"],
@@ -442,6 +451,9 @@ def run_episode(env, action_fn, seed: int) -> dict:
         "episode_return": float(sum(rewards)),
         "fc_mean_N": fc_mean,
         "fc_bias_N": fc_mean - target_force,
+        "fc_std_N": raw_std,
+        "fc_min_N": raw_min,
+        "fc_max_N": raw_max,
         "fc_filtered_std_N": filtered_std,
         "fc_filtered_min_N": filtered_min,
         "fc_filtered_max_N": filtered_max,
@@ -887,22 +899,20 @@ def _write_eval_csv(
     return summaries
 
 
+def _metric_ratio(policy: float, reference: float) -> float:
+    if reference <= 0.0 or not np.isfinite(policy) or not np.isfinite(reference):
+        return float("inf")
+    return policy / reference
+
+
 def selection_ratios(result: dict, baseline: dict) -> dict[str, float]:
-    """相对零控的比值。小于 1 表示 σ20、0–20 Hz 带功率或跨频谱密度低于零控。"""
-
-    def _lower_is_better(policy: float, reference: float) -> float:
-        if reference <= 0.0 or not np.isfinite(policy) or not np.isfinite(reference):
-            return float("inf")
-        return policy / reference
-
+    """相对零控的比值。小于 1 表示未滤波标准差、0–20 Hz 带功率或跨频谱密度低于零控。"""
     return {
-        "std": _lower_is_better(
-            float(result["fc_filtered_std_N"]), float(baseline["fc_filtered_std_N"])
-        ),
-        "psd": _lower_is_better(
+        "std": _metric_ratio(float(result["fc_std_N"]), float(baseline["fc_std_N"])),
+        "psd": _metric_ratio(
             float(result["fc_psd_band_N2"]), float(baseline["fc_psd_band_N2"])
         ),
-        "spf": _lower_is_better(
+        "spf": _metric_ratio(
             float(result.get("fc_psd_spf_N2_per_m", float("nan"))),
             float(baseline.get("fc_psd_spf_N2_per_m", float("nan"))),
         ),
@@ -914,15 +924,32 @@ def passes_zero_control_gates(
     baseline: dict,
 ) -> bool:
     """σ20、带功率严格低于零控，滤波后最小值更高，滤波后最大值更低。"""
+    std_ratio = _metric_ratio(
+        float(result["fc_filtered_std_N"]), float(baseline["fc_filtered_std_N"])
+    )
+    psd_ratio = _metric_ratio(
+        float(result["fc_psd_band_N2"]), float(baseline["fc_psd_band_N2"])
+    )
+    if any(not np.isfinite(ratio) or ratio >= 1.0 for ratio in (std_ratio, psd_ratio)):
+        return False
+    if not float(result["fc_filtered_min_N"]) > float(baseline["fc_filtered_min_N"]):
+        return False
+    if not float(result["fc_filtered_max_N"]) < float(baseline["fc_filtered_max_N"]):
+        return False
+    return True
+
+
+def passes_selection_gates(result: dict, baseline: dict) -> bool:
+    """未滤波标准差、带功率严格低于零控，未滤波最小值更高，未滤波最大值更低。"""
     ratios = selection_ratios(result, baseline)
     if any(
         not np.isfinite(ratios[key]) or ratios[key] >= 1.0
         for key in ("std", "psd")
     ):
         return False
-    if not float(result["fc_filtered_min_N"]) > float(baseline["fc_filtered_min_N"]):
+    if not float(result["fc_min_N"]) > float(baseline["fc_min_N"]):
         return False
-    if not float(result["fc_filtered_max_N"]) < float(baseline["fc_filtered_max_N"]):
+    if not float(result["fc_max_N"]) < float(baseline["fc_max_N"]):
         return False
     return True
 
@@ -933,6 +960,9 @@ def is_valid_periodic_eval_result(result: dict) -> bool:
     if int(result.get("n_samples", 0)) < 2:
         return False
     keys = (
+        "fc_min_N",
+        "fc_max_N",
+        "fc_std_N",
         "fc_filtered_min_N",
         "fc_filtered_max_N",
         "fc_mean_N",
@@ -946,7 +976,7 @@ def is_valid_periodic_eval_result(result: dict) -> bool:
 def compute_best_score(
     speed_results: dict[float, dict], baseline_results: dict[float, dict]
 ) -> float:
-    """各速度上 (σ20 比值 + 带功率比值) / 2 再对速度取平均。越小越好。"""
+    """各速度上 (未滤波标准差比值 + 带功率比值) / 2 再对速度取平均。越小越好。"""
     scores = []
     for speed, result in speed_results.items():
         ratios = selection_ratios(result, baseline_results[speed])
@@ -967,7 +997,7 @@ def is_best_checkpoint_eligible(
     baseline_results: dict[float, dict] | None = None,
     selection_speeds: tuple[float, ...] | None = None,
 ) -> bool:
-    """每个入选速度都要通过 passes_zero_control_gates。"""
+    """每个入选速度都要通过 passes_selection_gates。"""
     if not selection_speeds:
         return bool(np.isfinite(score) and score < 1.0)
     if speed_results is None or baseline_results is None:
@@ -975,11 +1005,49 @@ def is_best_checkpoint_eligible(
     for speed in selection_speeds:
         if speed not in speed_results or speed not in baseline_results:
             return False
-        if not passes_zero_control_gates(
+        if not passes_selection_gates(
             speed_results[speed], baseline_results[speed]
         ):
             return False
     return True
+
+
+def _mean_eval_results(results: list[dict]) -> dict:
+    if not results:
+        raise ValueError("cannot average an empty evaluation list")
+    diverged = next((row for row in results if row.get("diverged")), None)
+    if diverged is not None:
+        averaged = dict(diverged)
+        averaged["trajectory"] = {
+            "time_s": [],
+            "position_m": [],
+            "contact_force_N": [],
+            "control_force_N": [],
+        }
+        return averaged
+    averaged = dict(results[0])
+    skip = {
+        "trajectory",
+        "reason",
+        "speed_kmh",
+        "target_Fc_N",
+        "diverged",
+    }
+    for key, value in results[0].items():
+        if key in skip or isinstance(value, (bool, str, dict, list)):
+            continue
+        if isinstance(value, (int, float, np.floating, np.integer)):
+            averaged[key] = float(np.mean([float(row[key]) for row in results]))
+    averaged["n_samples"] = int(round(float(averaged["n_samples"])))
+    averaged["trajectory"] = {
+        "time_s": [],
+        "position_m": [],
+        "contact_force_N": [],
+        "control_force_N": [],
+    }
+    averaged["diverged"] = False
+    averaged["reason"] = ""
+    return averaged
 
 
 def periodic_evaluate(
@@ -995,12 +1063,18 @@ def periodic_evaluate(
         kwargs = _eval_speed_kwargs(env_kwargs, speed)
         eval_env = make_periodic_eval_env(kwargs, history_length=history_length)
         try:
-            speed_results[speed] = run_episode(
-                eval_env, agent_action_fn(agent), seed=EVAL_SEED
-            )
-            baseline_results[speed] = run_episode(
-                eval_env, lambda _obs: np.zeros(1, dtype=np.float32), seed=EVAL_SEED
-            )
+            policy_runs = [
+                run_episode(eval_env, agent_action_fn(agent), seed=seed)
+                for seed in PERIODIC_EVAL_SEEDS
+            ]
+            baseline_runs = [
+                run_episode(
+                    eval_env, lambda _obs: np.zeros(1, dtype=np.float32), seed=seed
+                )
+                for seed in PERIODIC_EVAL_SEEDS
+            ]
+            speed_results[speed] = _mean_eval_results(policy_runs)
+            baseline_results[speed] = _mean_eval_results(baseline_runs)
         finally:
             eval_env.close()
 
@@ -1078,13 +1152,17 @@ def _print_periodic_eval(
         relative_bias = float(result["fc_bias_N"]) / target if target else float("nan")
         print(
             f"  {int(speed):>3} km/h status={status:>24} "
+            f"std={result['fc_std_N']:.4f} "
             f"std20={result['fc_filtered_std_N']:.4f} "
             f"psd={result['fc_psd_band_N2']:.4f} "
             f"spf={result.get('fc_psd_spf_N2_per_m', float('nan')):.4f} "
+            f"zero_std={baseline['fc_std_N']:.4f} "
             f"zero_std20={baseline['fc_filtered_std_N']:.4f} "
             f"zero_psd={baseline['fc_psd_band_N2']:.4f} "
             f"zero_spf={baseline.get('fc_psd_spf_N2_per_m', float('nan')):.4f} "
             f"bias_N={result['fc_bias_N']:.4f} bias/target={relative_bias:.4f} "
+            f"min={result['fc_min_N']:.4f} max={result['fc_max_N']:.4f} "
+            f"zero_min={baseline['fc_min_N']:.4f} zero_max={baseline['fc_max_N']:.4f} "
             f"filt_min={result['fc_filtered_min_N']:.4f} filt_max={result['fc_filtered_max_N']:.4f} "
             f"zero_filt_min={baseline['fc_filtered_min_N']:.4f} "
             f"zero_filt_max={baseline['fc_filtered_max_N']:.4f} "
@@ -1099,9 +1177,9 @@ def _print_periodic_eval(
         )
     print(
         f"  selection score={score:.4f} eligible={eligible} "
-        f"(best: score = mean of σ20 and 0-20 Hz band-power ratios vs zero control; "
-        f"gates: std20 and band power strictly below zero control, "
-        f"filtered fc_min above and filtered fc_max below zero control{speeds})"
+        f"(best: score = mean of unfiltered std and 0-20 Hz band-power ratios vs zero control; "
+        f"gates: unfiltered std and band power strictly below zero control, "
+        f"unfiltered fc_min above and unfiltered fc_max below zero control{speeds})"
     )
 
 
@@ -1129,6 +1207,12 @@ CONTROL_SUMMARY_FIELDS = (
 PERIODIC_EVAL_FIELDS = (
     "step",
     "speed_kmh",
+    "fc_std_N",
+    "zero_fc_std_N",
+    "fc_min_N",
+    "zero_fc_min_N",
+    "fc_max_N",
+    "zero_fc_max_N",
     "fc_filtered_std_N",
     "zero_fc_filtered_std_N",
     "fc_psd_band_N2",
@@ -1200,6 +1284,12 @@ def append_periodic_eval_csv(
                 {
                     "step": int(step),
                     "speed_kmh": float(speed),
+                    "fc_std_N": float(result["fc_std_N"]),
+                    "zero_fc_std_N": float(baseline["fc_std_N"]),
+                    "fc_min_N": float(result["fc_min_N"]),
+                    "zero_fc_min_N": float(baseline["fc_min_N"]),
+                    "fc_max_N": float(result["fc_max_N"]),
+                    "zero_fc_max_N": float(baseline["fc_max_N"]),
                     "fc_filtered_std_N": float(result["fc_filtered_std_N"]),
                     "zero_fc_filtered_std_N": float(baseline["fc_filtered_std_N"]),
                     "fc_psd_band_N2": float(result["fc_psd_band_N2"]),
@@ -1532,7 +1622,7 @@ def train_sac_agent(
             action_rate_weight=action_rate_weight,
         )
         print(f"appended {eval_csv}")
-        # 分数是各速度 (σ20 比值 + 带功率比值) / 2 的平均。best_any 在分数有限且创新低时就写盘，不等合格线。
+        # 分数是各速度 (未滤波标准差比值 + 带功率比值) / 2 的平均。best_any 在分数有限且创新低时就写盘，不等合格线。
         if any_update and np.isfinite(score) and score < best_any_score:
             best_any_score = score
             best_any_step = step
@@ -1583,15 +1673,20 @@ def train_sac_agent(
 
 
 def _resolve_seed_dir(seed_dir: Path) -> tuple[str, str]:
-    """seed 目录内优先加载 best/best_model.pth，否则回落到 final_train_model.pth。不读 best_any。"""
-    best_path = seed_dir / BEST_MODEL_DIR / BEST_MODEL_NAME
-    if best_path.is_file():
-        return str(seed_dir / BEST_MODEL_DIR), BEST_MODEL_NAME
+    """seed 目录内按 best → best_any → final_train_model.pth 加载。"""
+    for directory in (BEST_MODEL_DIR, BEST_ANY_MODEL_DIR):
+        candidate = seed_dir / directory / BEST_MODEL_NAME
+        if candidate.is_file():
+            print(f"loading {directory}/{BEST_MODEL_NAME} from {seed_dir}")
+            return str(seed_dir / directory), BEST_MODEL_NAME
     final_path = seed_dir / FINAL_MODEL_NAME
     if final_path.is_file():
+        print(f"loading {FINAL_MODEL_NAME} from {seed_dir}")
         return str(seed_dir), FINAL_MODEL_NAME
     raise FileNotFoundError(
-        f"no {BEST_MODEL_DIR}/{BEST_MODEL_NAME} or {FINAL_MODEL_NAME} checkpoint in: {seed_dir}"
+        f"no {BEST_MODEL_DIR}/{BEST_MODEL_NAME}, "
+        f"{BEST_ANY_MODEL_DIR}/{BEST_MODEL_NAME} or {FINAL_MODEL_NAME} "
+        f"checkpoint in: {seed_dir}"
     )
 
 

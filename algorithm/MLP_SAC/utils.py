@@ -1,10 +1,10 @@
-"""MLP-SAC：历史窗口编码、观测归一化和 actor/critic。"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
 
+import numpy as np
 import torch
+from tensordict import TensorDict
 from tensordict.nn import TensorDictModule, TensorDictSequential
 from torch import Tensor, nn
 from torchrl.data import Bounded
@@ -12,10 +12,14 @@ from torchrl.modules import ProbabilisticActor, TanhNormal
 
 OBS_NORM_EPS = 1e-8
 OBS_NORMED_KEY = "observation_normed"
-# TanhNormal 在动作贴近 ±1 且标准差过小时，log_prob 会到 -1e6 以下。
-# 下限 -5 对应标准差约 0.0067；再配合 tanh_loc，把均值限制在 (-5, 5)。
 LOG_STD_MIN = -5.0
 LOG_STD_MAX = 2.0
+
+
+def _require_tensor(value, name: str) -> Tensor:
+    if not isinstance(value, Tensor):
+        raise TypeError(f"{name} must be a Tensor, got {type(value).__name__}")
+    return value
 
 
 class RunningObsNorm(nn.Module):
@@ -32,21 +36,18 @@ class RunningObsNorm(nn.Module):
     ):
         super().__init__()
         self.obs_shape = tuple(obs_shape)
-        if len(self.obs_shape) != 2:
-            raise ValueError(f'MLP-SAC observation must be a history window, got {self.obs_shape}')
         self.feat_shape = (int(obs_shape[-1]),)
         self.clip_range = float(clip_range)
         self.enabled = bool(enabled)
-        self.register_buffer('mean', torch.zeros(self.feat_shape, device=device))
-        self.register_buffer('var', torch.ones(self.feat_shape, device=device))
-        self.register_buffer('count', torch.tensor(1e-4, device=device))
+        self.register_buffer("mean", torch.zeros(self.feat_shape, device=device))
+        self.register_buffer("var", torch.ones(self.feat_shape, device=device))
+        self.register_buffer("count", torch.tensor(1e-4, device=device))
 
     @torch.no_grad()
     def update(self, obs: Tensor) -> None:
         if not self.enabled:
             return
         obs = obs.detach().to(self.mean.device)
-        # 窗口相邻帧大量重复，只统计当前这一拍。
         flat = obs[..., -1, :].reshape(-1, *self.feat_shape).to(torch.float64)
         n = flat.shape[0]
         batch_mean = flat.mean(dim=0)
@@ -80,12 +81,12 @@ def build_obs_norm_layer(obs_norm: RunningObsNorm) -> TensorDictModule:
 
 
 ACTIVATIONS: dict[str, type[nn.Module]] = {
-    'relu': nn.ReLU,
-    'tanh': nn.Tanh,
-    'silu': nn.SiLU,
-    'elu': nn.ELU,
-    'gelu': nn.GELU,
-    'leaky_relu': nn.LeakyReLU,
+    "relu": nn.ReLU,
+    "tanh": nn.Tanh,
+    "silu": nn.SiLU,
+    "elu": nn.ELU,
+    "gelu": nn.GELU,
+    "leaky_relu": nn.LeakyReLU,
 }
 
 DEFAULT_MLP_HIDDEN = 256
@@ -94,7 +95,9 @@ DEFAULT_MLP_HIDDEN = 256
 def make_activation(name: str) -> nn.Module:
     cls = ACTIVATIONS.get(str(name).lower())
     if cls is None:
-        raise ValueError(f'unknown activation {name!r}, expected one of {sorted(ACTIVATIONS)}')
+        raise ValueError(
+            f"unknown activation {name!r}, expected one of {sorted(ACTIVATIONS)}"
+        )
     return cls()
 
 
@@ -160,23 +163,17 @@ class QHead(nn.Module):
 
 
 class HistoryMLP(nn.Module):
-    """帧顺序由输入位置携带。"""
-
     def __init__(
         self,
         input_shape: Sequence[int],
         hidden_sizes: Sequence[int] | None = None,
-        activation: str = 'relu',
+        activation: str = "relu",
         device: str | int | torch.device | None = None,
         **kwargs,
     ):
         super().__init__()
-        if len(input_shape) != 2:
-            raise ValueError(f'HistoryMLP expects input_shape (seq_len, obs_dim), got {tuple(input_shape)}')
 
         seq_len, obs_dim = int(input_shape[0]), int(input_shape[1])
-        if seq_len <= 0 or obs_dim <= 0:
-            raise ValueError(f'HistoryMLP expects positive seq_len and obs_dim, got {tuple(input_shape)}')
 
         hidden_sizes = tuple(hidden_sizes) if hidden_sizes else (DEFAULT_MLP_HIDDEN,)
         self.input_shape = (seq_len, obs_dim)
@@ -185,28 +182,21 @@ class HistoryMLP(nn.Module):
         layers: list[nn.Module] = []
         in_dim = seq_len * obs_dim
         for hidden in hidden_sizes:
-            layers += [nn.Linear(in_dim, hidden, device=device), make_activation(activation)]
+            layers += [
+                nn.Linear(in_dim, hidden, device=device),
+                make_activation(activation),
+            ]
             in_dim = hidden
         self.model = nn.Sequential(*layers)
 
     def forward(self, observations: Tensor) -> Tensor:
-        seq_len, obs_dim = self.input_shape
-        # 不从 self.parameters() 取设备：SACLoss 的 vmap 集成执行时参数会被临时换出；
-        # 输入张量由 collector/learner 保证在正确设备上
         x = torch.as_tensor(observations, dtype=torch.float32)
-        if x.ndim < 3 or x.shape[-2:] != self.input_shape:
-            raise ValueError(f'HistoryMLP expects trailing shape {self.input_shape}, got {tuple(x.shape)}')
-        # pseudo-vmap 集成会带来额外的前置维，压平进 batch 处理
         lead_shape = x.shape[:-2]
         x = x.reshape(-1, *self.input_shape)
         return self.model(x.flatten(start_dim=1)).reshape(*lead_shape, self.output_dim)
 
 
 def _history_encoder(obs_shape: tuple[int, ...], config, device) -> HistoryMLP:
-    if len(obs_shape) != 2:
-        raise ValueError(
-            f"History_MLP expects (seq_len, obs_dim) observation, got {obs_shape}"
-        )
     return HistoryMLP(
         obs_shape,
         list(config.representation_hidden_size),
@@ -233,9 +223,11 @@ def build_actor(
         ),
     )
     return ProbabilisticActor(
-        spec=Bounded(-1.0, 1.0, (action_dim,), device=device),
+        spec=Bounded(-1.0, 1.0, torch.Size([action_dim]), device=device),
         in_keys=["loc", "scale"],
-        module=TensorDictModule(body, in_keys=[OBS_NORMED_KEY], out_keys=["loc", "scale"]),
+        module=TensorDictModule(
+            body, in_keys=[OBS_NORMED_KEY], out_keys=["loc", "scale"]
+        ),
         distribution_class=TanhNormal,
         distribution_kwargs={"low": -1.0, "high": 1.0, "tanh_loc": True},
         return_log_prob=False,
@@ -250,16 +242,163 @@ def build_qvalue(
 ):
     encoder = _history_encoder(obs_shape, config, device)
     return TensorDictSequential(
-        TensorDictModule(encoder, in_keys=[OBS_NORMED_KEY], out_keys=["feat"]),
-        TensorDictModule(
-            QHead(
-                encoder.output_dim,
-                action_dim,
-                read_hidden_sizes(config, "critic_hidden_size"),
-                config.activation,
-                device,
+        [
+            TensorDictModule(encoder, in_keys=[OBS_NORMED_KEY], out_keys=["feat"]),
+            TensorDictModule(
+                QHead(
+                    encoder.output_dim,
+                    action_dim,
+                    read_hidden_sizes(config, "critic_hidden_size"),
+                    config.activation,
+                    device,
+                ),
+                in_keys=["feat", "action"],
+                out_keys=["state_action_value"],
             ),
-            in_keys=["feat", "action"],
-            out_keys=["state_action_value"],
-        ),
+        ]
     )
+
+
+def _window_batch(tensor: Tensor) -> Tensor:
+    flat = tensor.reshape(-1, *tensor.shape[-2:])
+    return flat
+
+
+class HistoryFrameReplay:
+    def __init__(
+        self,
+        capacity: int,
+        batch_size: int,
+        history_length: int,
+        obs_dim: int,
+    ):
+        self.capacity = int(capacity)
+        self.batch_size = int(batch_size)
+        self.history_length = int(history_length)
+        self.obs_dim = int(obs_dim)
+        self._episodes: dict[int, list[np.ndarray]] = {}
+        self._refcount: dict[int, int] = {}
+        self._episode = np.full(self.capacity, -1, dtype=np.int64)
+        self._step = np.zeros(self.capacity, dtype=np.int32)
+        self._action: torch.Tensor | None = None
+        self._reward = torch.zeros(self.capacity, 1, 1, dtype=torch.float32)
+        self._done = torch.zeros(self.capacity, 1, 1, dtype=torch.bool)
+        self._terminated = torch.zeros(self.capacity, 1, 1, dtype=torch.bool)
+        self._truncated = torch.zeros(self.capacity, 1, 1, dtype=torch.bool)
+        self._size = 0
+        self._cursor = 0
+
+    def __len__(self) -> int:
+        return self._size
+
+    def _drop(self, index: int) -> None:
+        episode = int(self._episode[index])
+        if episode < 0:
+            return
+        left = self._refcount.get(episode, 0) - 1
+        if left <= 0:
+            self._refcount.pop(episode, None)
+            self._episodes.pop(episode, None)
+        else:
+            self._refcount[episode] = left
+        self._episode[index] = -1
+
+    def extend(self, data: TensorDict) -> None:
+        history_length = self.history_length
+        observation = _window_batch(
+            _require_tensor(data["observation"], "observation"),
+        )
+        next_observation = _window_batch(
+            _require_tensor(data["next", "observation"], "next observation"),
+        )
+        action = _require_tensor(data["action"], "action")
+        action = action.reshape(observation.shape[0], *action.shape[-1:])
+        if action.ndim == 2:
+            action = action.unsqueeze(1)
+        reward = _require_tensor(data["next", "reward"], "reward").reshape(
+            observation.shape[0], 1, 1
+        )
+        done = _require_tensor(data["next", "done"], "done").reshape(
+            observation.shape[0], 1, 1
+        )
+        terminated = _require_tensor(data["next", "terminated"], "terminated").reshape(
+            observation.shape[0], 1, 1
+        )
+        truncated = _require_tensor(data["next", "truncated"], "truncated").reshape(
+            observation.shape[0], 1, 1
+        )
+        traj_ids = _require_tensor(data["collector", "traj_ids"], "traj_ids").reshape(
+            -1
+        )
+        if self._action is None:
+            self._action = torch.zeros(
+                self.capacity, *action.shape[1:], dtype=action.dtype
+            )
+
+        observation_np = observation.detach().cpu().numpy()
+        next_np = next_observation.detach().cpu().numpy()
+        for env_index in range(observation.shape[0]):
+            if self._size == self.capacity:
+                self._drop(self._cursor)
+            else:
+                self._size += 1
+            episode = int(traj_ids[env_index])
+            frames = self._episodes.get(episode)
+            if frames is None:
+                frames = [
+                    observation_np[env_index, t].copy() for t in range(history_length)
+                ]
+                self._episodes[episode] = frames
+                self._refcount[episode] = 0
+            frames.append(next_np[env_index, -1].copy())
+            step = len(frames) - history_length - 1
+            slot = self._cursor
+            self._episode[slot] = episode
+            self._step[slot] = step
+            self._action[slot] = action[env_index].detach().cpu()
+            self._reward[slot] = reward[env_index].detach().cpu()
+            self._done[slot] = done[env_index].detach().cpu()
+            self._terminated[slot] = terminated[env_index].detach().cpu()
+            self._truncated[slot] = truncated[env_index].detach().cpu()
+            self._refcount[episode] = self._refcount.get(episode, 0) + 1
+            self._cursor = (self._cursor + 1) % self.capacity
+
+    def sample(self) -> TensorDict:
+        action = self._action
+        if action is None:
+            raise RuntimeError("cannot sample from an empty history replay")
+        indices = np.random.randint(0, self._size, size=self.batch_size)
+        history_length = self.history_length
+        observation = np.empty(
+            (self.batch_size, 1, history_length, self.obs_dim), dtype=np.float32
+        )
+        next_observation = np.empty_like(observation)
+        for batch_index, slot in enumerate(indices):
+            episode = int(self._episode[slot])
+            step = int(self._step[slot])
+            frames = self._episodes[episode]
+            observation[batch_index, 0] = np.stack(frames[step : step + history_length])
+            next_observation[batch_index, 0] = np.stack(
+                frames[step + 1 : step + 1 + history_length]
+            )
+        index = torch.as_tensor(indices, dtype=torch.int64)
+        return TensorDict(
+            {
+                "observation": torch.as_tensor(observation),
+                "action": action[index],
+                "done": self._done[index],
+                "terminated": self._terminated[index],
+                "truncated": self._truncated[index],
+                "next": TensorDict(
+                    {
+                        "observation": torch.as_tensor(next_observation),
+                        "reward": self._reward[index],
+                        "done": self._done[index],
+                        "terminated": self._terminated[index],
+                        "truncated": self._truncated[index],
+                    },
+                    batch_size=[self.batch_size, 1],
+                ),
+            },
+            batch_size=[self.batch_size, 1],
+        )

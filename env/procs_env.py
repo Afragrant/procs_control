@@ -13,7 +13,7 @@ from .procs_core import (
     target_contact_force,
 )
 
-# 弓头、上框架、下框架加速度，弓头−下框架位移，车速，上一步控制力
+# 弓头、上框架、下框架加速度，弓头−下框架位移，车速，上一步归一化动作
 OBSERVATION_DIM = 6
 
 # 接触迭代失败时终止并给出的惩罚。须大于当前奖励下打满动作跑完整段的代价。
@@ -39,10 +39,10 @@ def force_limit_n(speed_kmh: float) -> float:
 def force_limit_penalty(
     force_n: float | np.ndarray, speed_kmh: float
 ) -> float | np.ndarray:
-    """速度不超过 200 km/h 时上限 300 N，更快时上限 350 N；超限罚相对超出量的平方。"""
     limit = force_limit_n(speed_kmh)
+    target = target_contact_force(speed_kmh)
     force = np.asarray(force_n, dtype=np.float64)
-    penalty = np.square(np.maximum(force - limit, 0.0) / limit)
+    penalty = np.square(np.maximum(force - limit, 0.0) / target)
     if penalty.ndim == 0:
         return float(penalty)
     return penalty
@@ -55,7 +55,6 @@ def contact_tracking_penalty(
     force_below_weight: float = DEFAULT_FORCE_BELOW_WEIGHT,
     force_above_weight: float = DEFAULT_FORCE_ABOVE_WEIGHT,
 ) -> float | np.ndarray:
-    """相对目标接触力的平方误差。低于目标乘 force_below_weight，高于目标乘 force_above_weight。"""
     relative = (np.asarray(force_n, dtype=np.float64) - float(target_force)) / float(
         target_force
     )
@@ -138,19 +137,15 @@ class ProcsEnv(gym.Env):
         }
 
         frame_low = np.array(
-            [-500.0, -500.0, -500.0, -1.0, 0.0, -self.action_max], dtype=np.float32
+            [-500.0, -500.0, -500.0, -1.0, 0.0, -1.0], dtype=np.float32
         )
-        frame_high = np.array(
-            [500.0, 500.0, 500.0, 1.0, 120.0, self.action_max], dtype=np.float32
-        )
+        frame_high = np.array([500.0, 500.0, 500.0, 1.0, 120.0, 1.0], dtype=np.float32)
         if self.history_length:
             obs_low = np.tile(frame_low, (self.history_length, 1))
             obs_high = np.tile(frame_high, (self.history_length, 1))
         else:
             obs_low, obs_high = frame_low, frame_high
         self.observation_space = gym.spaces.Box(obs_low, obs_high, dtype=np.float32)
-
-        # 动作空间：归一化后 [-1, 1]，映射为 ±action_max N，本控制步内保持不变。
         self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,), dtype=np.float32)
 
         self._core: ProcsCore | None = None
@@ -330,9 +325,7 @@ class ProcsEnv(gym.Env):
         return self.action_penalty_weight * (float(normalized_action) ** 2)
 
     def _previous_normalized_action(self) -> float:
-        if self.action_max == 0.0:
-            return 0.0
-        return float(self._previous_action) / self.action_max
+        return float(self._previous_action)
 
     def _get_rew(
         self,
@@ -380,7 +373,7 @@ class ProcsEnv(gym.Env):
         try:
             hist = self.do_simulation(u, n_frames)
         except (FloatingPointError, ValueError):
-            return self._divergence_step(f3)
+            return self._divergence_step(normalized_action)
 
         if hist["n_actual"] == 0:
             # 这一步没有推进仿真，观测仍对应当前状态和产生它的动作
@@ -395,7 +388,7 @@ class ProcsEnv(gym.Env):
             and np.isfinite(signed_n).all()
             and np.isfinite(self._core.current_observation()).all()
         ):
-            return self._divergence_step(f3)
+            return self._divergence_step(normalized_action)
 
         reward, reward_info = self._get_rew(
             force_n,
@@ -403,7 +396,7 @@ class ProcsEnv(gym.Env):
             normalized_action,
         )
 
-        self._previous_action = f3
+        self._previous_action = normalized_action
         obs = self._publish(self._get_obs())
 
         terminated = False
@@ -422,8 +415,8 @@ class ProcsEnv(gym.Env):
             info["trajectory_control_force_N"] = np.full(n_actual, u, dtype=np.float64)
         return obs, float(reward), terminated, truncated, info
 
-    def _divergence_step(self, f3: float):
-        self._previous_action = f3
+    def _divergence_step(self, normalized_action: float):
+        self._previous_action = float(normalized_action)
         frame = self._get_obs()
         if not np.isfinite(frame).all():
             frame = np.zeros_like(frame)
