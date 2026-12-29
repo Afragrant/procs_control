@@ -7,8 +7,10 @@ env_kwargs:
   dt_base: 1.0e-3
   frame_skip: 10
   action_max: 100.0
-  action_rate_weight: 0.01
-  action_penalty_weight: 0.01
+  force_below_weight: 1.7
+  force_above_weight: 1.0
+  action_rate_weight: 0.1
+  action_penalty_weight: 0.1
   wear_amplitude: 0.001
   wear_wavelength: 0.6
   irregularity: false

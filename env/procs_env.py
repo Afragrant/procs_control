@@ -16,24 +16,54 @@ from .procs_core import (
 # 弓头、上框架、下框架加速度，弓头−下框架位移，车速，上一步控制力
 OBSERVATION_DIM = 6
 
-DIVERGENCE_PENALTY = 1500.0
-# 训练奖励整体缩小，五项相对权重不变。info 里的力/动作代价仍是未缩放的牛顿平方。
-REWARD_SCALE = 1.0e-3
+# 接触迭代失败时终止并给出的惩罚。须大于当前奖励下打满动作跑完整段的代价。
+DIVERGENCE_PENALTY = 5000.0
 FORCE_LIMIT_N_AT_OR_BELOW_200 = 300.0
 FORCE_LIMIT_N_ABOVE_200 = 350.0
+DEFAULT_ACTION_WEIGHT = 0.1
+# 低于目标的相对误差权重大于高于目标的权重，避免靠降低平均接触力减小绝对波动。
+DEFAULT_FORCE_BELOW_WEIGHT = 1.7
+DEFAULT_FORCE_ABOVE_WEIGHT = 1.0
 # 与 MuJoCo 一样：物理积分步长和策略控制步长分开。
 DEFAULT_FRAME_SKIP = 1
 
 
-def force_limit_penalty(force_n: float, speed_kmh: float) -> float:
-    """速度不超过 200 km/h 时，接触力超过 300 N 罚 (fc-300)^2；更快时超过 350 N 罚 (fc-350)^2。"""
-    limit = (
+def force_limit_n(speed_kmh: float) -> float:
+    return (
         FORCE_LIMIT_N_AT_OR_BELOW_200
         if float(speed_kmh) <= 200.0
         else FORCE_LIMIT_N_ABOVE_200
     )
-    excess = float(force_n) - limit
-    return excess * excess if excess > 0.0 else 0.0
+
+
+def force_limit_penalty(
+    force_n: float | np.ndarray, speed_kmh: float
+) -> float | np.ndarray:
+    """速度不超过 200 km/h 时上限 300 N，更快时上限 350 N；超限罚相对超出量的平方。"""
+    limit = force_limit_n(speed_kmh)
+    force = np.asarray(force_n, dtype=np.float64)
+    penalty = np.square(np.maximum(force - limit, 0.0) / limit)
+    if penalty.ndim == 0:
+        return float(penalty)
+    return penalty
+
+
+def contact_tracking_penalty(
+    force_n: float | np.ndarray,
+    target_force: float,
+    *,
+    force_below_weight: float = DEFAULT_FORCE_BELOW_WEIGHT,
+    force_above_weight: float = DEFAULT_FORCE_ABOVE_WEIGHT,
+) -> float | np.ndarray:
+    """相对目标接触力的平方误差。低于目标乘 force_below_weight，高于目标乘 force_above_weight。"""
+    relative = (np.asarray(force_n, dtype=np.float64) - float(target_force)) / float(
+        target_force
+    )
+    penalty = float(force_below_weight) * np.square(np.minimum(relative, 0.0))
+    penalty = penalty + float(force_above_weight) * np.square(np.maximum(relative, 0.0))
+    if np.ndim(penalty) == 0:
+        return float(penalty)
+    return penalty
 
 
 def parse_frame_skip(value, *, default: int = DEFAULT_FRAME_SKIP) -> int:
@@ -51,8 +81,6 @@ def control_dt(env_kwargs: dict | None = None, *, dt_base: float = DT_BASE) -> f
 
 
 class ProcsEnv(gym.Env):
-    metadata: dict[str, Any] = {"render_modes": []}
-
     def __init__(
         self,
         pantograph: int = 1,
@@ -70,8 +98,10 @@ class ProcsEnv(gym.Env):
         actuator_bias: float = 0.0,
         skip_spans: int = N_SKIP_SPANS,
         action_max: float = 100.0,
-        action_rate_weight: float = 0.01,
-        action_penalty_weight: float = 0.01,
+        force_below_weight: float = DEFAULT_FORCE_BELOW_WEIGHT,
+        force_above_weight: float = DEFAULT_FORCE_ABOVE_WEIGHT,
+        action_rate_weight: float = DEFAULT_ACTION_WEIGHT,
+        action_penalty_weight: float = DEFAULT_ACTION_WEIGHT,
         max_newton_iter: int = 10,
         record_eval_trajectory: bool = False,
         history_length: int = 0,
@@ -95,13 +125,15 @@ class ProcsEnv(gym.Env):
         self.actuator_bias = float(actuator_bias)
         self.skip_spans = skip_spans
         self.action_max = float(action_max)
+        self.force_below_weight = float(force_below_weight)
+        self.force_above_weight = float(force_above_weight)
         self.action_rate_weight = float(action_rate_weight)
         self.action_penalty_weight = float(action_penalty_weight)
         self.max_newton_iter = max_newton_iter
         self.record_eval_trajectory = bool(record_eval_trajectory)
         self.history_length = parse_history_length(history_length, default=0)
         self.metadata = {
-            **self.metadata,
+            "render_modes": [],
             "render_fps": int(np.round(1.0 / self.dt)),
         }
 
@@ -224,7 +256,6 @@ class ProcsEnv(gym.Env):
         return frames
 
     def do_simulation(self, ctrl: float, n_frames: int) -> dict:
-        """保持控制力 ``ctrl``，推进 ``n_frames`` 个物理积分步。"""
         if self._core is None:
             raise RuntimeError("simulation step requested before reset()")
         return self._core.advance(int(n_frames), float(ctrl))
@@ -274,42 +305,56 @@ class ProcsEnv(gym.Env):
         return obs, info
 
     def _contact_costs(
-        self, force_n: float, signed_n: float
+        self, force_n: np.ndarray, signed_n: np.ndarray
     ) -> tuple[float, float, float]:
-        """用控制步结束时的瞬时接触力，与 MuJoCo 读取步末状态一致。"""
+        if self._core is None:
+            raise RuntimeError("contact costs requested before reset()")
+        force = np.asarray(force_n, dtype=np.float64).reshape(-1)
+        signed = np.asarray(signed_n, dtype=np.float64).reshape(-1)
         target_force = target_contact_force(self._core.speed_kmh)
-        force_mse = (float(force_n) - target_force) ** 2
-        loss_penalty = min(float(signed_n), 0.0) ** 2
-        limit_penalty = force_limit_penalty(float(force_n), self._core.speed_kmh)
+        force_mse = float(
+            np.sum(
+                contact_tracking_penalty(
+                    force,
+                    target_force,
+                    force_below_weight=self.force_below_weight,
+                    force_above_weight=self.force_above_weight,
+                )
+            )
+        )
+        loss_penalty = float(np.sum((np.minimum(signed, 0.0) / target_force) ** 2))
+        limit_penalty = float(np.sum(force_limit_penalty(force, self._core.speed_kmh)))
         return force_mse, loss_penalty, limit_penalty
 
     def control_cost(self, normalized_action: float) -> float:
-        """动作幅度代价。MuJoCo 用 ``||action||^2``；这里仍按物理控制力平方计。"""
-        return self.action_penalty_weight * (
-            (self.action_max * float(normalized_action)) ** 2
-        )
+        return self.action_penalty_weight * (float(normalized_action) ** 2)
+
+    def _previous_normalized_action(self) -> float:
+        if self.action_max == 0.0:
+            return 0.0
+        return float(self._previous_action) / self.action_max
 
     def _get_rew(
         self,
-        force_n: float,
-        signed_n: float,
+        force_n: np.ndarray,
+        signed_n: np.ndarray,
         normalized_action: float,
-        f3: float,
     ) -> tuple[float, dict[str, float]]:
         force_mse, loss_penalty, limit_penalty = self._contact_costs(force_n, signed_n)
         action_penalty = self.control_cost(normalized_action)
-        action_delta = float(f3) - self._previous_action
+        action_delta = float(normalized_action) - self._previous_normalized_action()
         action_rate_penalty = self.action_rate_weight * (action_delta**2)
 
-        reward_force = -REWARD_SCALE * force_mse
-        reward_loss = -REWARD_SCALE * loss_penalty
-        reward_limit = -REWARD_SCALE * limit_penalty
-        reward_ctrl = -REWARD_SCALE * action_penalty
-        reward_rate = -REWARD_SCALE * action_rate_penalty
+        reward_force = -force_mse
+        reward_loss = -loss_penalty
+        reward_limit = -limit_penalty
+        reward_ctrl = -action_penalty
+        reward_rate = -action_rate_penalty
         reward = reward_force + reward_loss + reward_limit + reward_ctrl + reward_rate
 
         reward_info = {
             "force_mse": force_mse,
+            "force_loss_penalty": loss_penalty,
             "force_limit_penalty": limit_penalty,
             "action_penalty": action_penalty,
             "action_rate_penalty": action_rate_penalty,
@@ -353,10 +398,9 @@ class ProcsEnv(gym.Env):
             return self._divergence_step(f3)
 
         reward, reward_info = self._get_rew(
-            float(force_n[-1]),
-            float(signed_n[-1]),
+            force_n,
+            signed_n,
             normalized_action,
-            f3,
         )
 
         self._previous_action = f3
@@ -386,7 +430,7 @@ class ProcsEnv(gym.Env):
         obs = self._publish(frame)
         return (
             obs,
-            -REWARD_SCALE * DIVERGENCE_PENALTY,
+            -DIVERGENCE_PENALTY,
             True,
             False,
             {"diverged": True, "reason": "contact_nonconvergence"},

@@ -1147,6 +1147,8 @@ PERIODIC_EVAL_FIELDS = (
     "action_rate_cost",
     "score",
     "eligible",
+    "force_below_weight",
+    "force_above_weight",
     "action_penalty_weight",
     "action_rate_weight",
 )
@@ -1171,6 +1173,8 @@ def append_periodic_eval_csv(
     score: float,
     eligible: bool,
     *,
+    force_below_weight: float,
+    force_above_weight: float,
     action_penalty_weight: float,
     action_rate_weight: float,
 ) -> Path:
@@ -1218,6 +1222,8 @@ def append_periodic_eval_csv(
                     "action_rate_cost": float(result["action_rate_cost"]),
                     "score": float(score),
                     "eligible": bool(eligible),
+                    "force_below_weight": float(force_below_weight),
+                    "force_above_weight": float(force_above_weight),
                     "action_penalty_weight": float(action_penalty_weight),
                     "action_rate_weight": float(action_rate_weight),
                 }
@@ -1461,8 +1467,10 @@ def train_sac_agent(
     _validate_training_schedule(running_steps, num_envs, eval_interval)
 
     env_kwargs = dict(env_kwargs or getattr(agent.config, "env_kwargs", {}) or {})
-    action_penalty_weight = float(env_kwargs.get("action_penalty_weight", 0.01))
-    action_rate_weight = float(env_kwargs.get("action_rate_weight", 0.01))
+    force_below_weight = float(env_kwargs.get("force_below_weight", 1.7))
+    force_above_weight = float(env_kwargs.get("force_above_weight", 1.0))
+    action_penalty_weight = float(env_kwargs.get("action_penalty_weight", 0.1))
+    action_rate_weight = float(env_kwargs.get("action_rate_weight", 0.1))
     segments = _iter_training_segments(running_steps, eval_interval)
     total_vec_steps = running_steps // num_envs
     print(
@@ -1518,6 +1526,8 @@ def train_sac_agent(
             baseline_results,
             score,
             eligible,
+            force_below_weight=force_below_weight,
+            force_above_weight=force_above_weight,
             action_penalty_weight=action_penalty_weight,
             action_rate_weight=action_rate_weight,
         )

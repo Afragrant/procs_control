@@ -29,7 +29,7 @@ def target_contact_force(speed_kmh: float) -> float:
 
 
 def uplift_force(speed_kmh: float) -> float:
-    return 0.00097 * float(speed_kmh) ** 2 + 100.0
+    return target_contact_force(speed_kmh)
 
 
 def actuator_force(command_n: float, delta: float = 1.0, bias_n: float = 0.0) -> float:
